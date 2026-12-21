@@ -1,0 +1,57 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer CoarseReconBuffer {
+    vec4 coarseRecon[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer LapMagBuffer {
+    vec4 lapMag[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer FineReconBuffer {
+    vec4 fineRecon[];
+};
+
+layout(push_constant) uniform PushConsts {
+    int fineW;
+    int fineH;
+    int coarseW;
+    int coarseH;
+    int clampFinal;
+} pc;
+
+vec4 sampleBilinear(float fx, float fy) {
+    float cx = clamp(fx, 0.0, float(pc.coarseW - 1));
+    float cy = clamp(fy, 0.0, float(pc.coarseH - 1));
+    int x0 = int(floor(cx));
+    int y0 = int(floor(cy));
+    int x1 = min(x0 + 1, pc.coarseW - 1);
+    int y1 = min(y0 + 1, pc.coarseH - 1);
+    float tx = cx - float(x0);
+    float ty = cy - float(y0);
+
+    vec4 c00 = coarseRecon[y0 * pc.coarseW + x0];
+    vec4 c10 = coarseRecon[y0 * pc.coarseW + x1];
+    vec4 c01 = coarseRecon[y1 * pc.coarseW + x0];
+    vec4 c11 = coarseRecon[y1 * pc.coarseW + x1];
+
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    if (gx >= pc.fineW || gy >= pc.fineH) return;
+
+    float ux = ((float(gx) + 0.5) * float(pc.coarseW) / float(pc.fineW)) - 0.5;
+    float uy = ((float(gy) + 0.5) * float(pc.coarseH) / float(pc.fineH)) - 0.5;
+
+    int idx = gy * pc.fineW + gx;
+    vec4 reconstructed = sampleBilinear(ux, uy) + lapMag[idx];
+    if (pc.clampFinal != 0) {
+        reconstructed = clamp(reconstructed, vec4(0.0), vec4(1.0));
+    }
+    fineRecon[idx] = reconstructed;
+}

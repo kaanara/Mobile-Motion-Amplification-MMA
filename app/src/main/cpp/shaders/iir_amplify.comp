@@ -1,0 +1,62 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LapInBuffer {
+    vec4 lapIn[];
+};
+
+layout(std430, set = 0, binding = 1) coherent buffer State1Buffer {
+    vec4 state1[];
+};
+
+layout(std430, set = 0, binding = 2) coherent buffer State2Buffer {
+    vec4 state2[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer LapMagOutBuffer {
+    vec4 lapMagOut[];
+};
+
+layout(push_constant) uniform PushConsts {
+    int width;
+    int height;
+    int isFirstFrame;
+    float b0;
+    float a1;
+    float a2;
+    float alphaY;
+    float alphaChroma;
+} pc;
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    if (gx >= pc.width || gy >= pc.height) return;
+
+    int idx = gy * pc.width + gx;
+    vec4 x = lapIn[idx];
+
+    vec4 s1;
+    vec4 s2;
+    if (pc.isFirstFrame != 0) {
+        // Exact DC steady-state initial condition so y[0] == 0 (no startup flash)
+        s1 = -pc.b0 * x;
+        s2 = -pc.b0 * x;
+    } else {
+        s1 = state1[idx];
+        s2 = state2[idx];
+    }
+
+    // Direct Form II Transposed 2nd-order Butterworth bandpass biquad (b1 = 0, b2 = -b0)
+    vec4 y = pc.b0 * x + s1;
+    vec4 nextS1 = s2 - pc.a1 * y;
+    vec4 nextS2 = (-pc.b0 * x) - pc.a2 * y;
+
+    state1[idx] = nextS1;
+    state2[idx] = nextS2;
+
+    vec4 gain = vec4(pc.alphaY, pc.alphaChroma, pc.alphaChroma, 0.0);
+    vec4 delta = clamp(gain * y, vec4(-0.65), vec4(0.65));
+    lapMagOut[idx] = x + delta;
+}

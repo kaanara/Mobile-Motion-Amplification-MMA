@@ -1,0 +1,1 @@
+-keep class com.mma.s25ultra.nativebridge.** { *; }
