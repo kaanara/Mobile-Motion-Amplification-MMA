@@ -1,7 +1,7 @@
 #version 450
 
-// Optimized for Qualcomm Adreno 830 wave64 subgroup size (16 x 4 = 64 invocations)
-layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+// Portable 8x8 (64-invocation) workgroup for broad mobile GPU compatibility & 2D cache locality
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuffer {
     vec4 srcPixels[];

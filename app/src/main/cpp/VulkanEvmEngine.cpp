@@ -1,5 +1,6 @@
 #include "VulkanEvmEngine.h"
 #include <android/log.h>
+#include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cstring>
 
@@ -94,7 +95,7 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
 
     config_ = config;
     config_.pyramidLevels = std::clamp(config.pyramidLevels, 3, 5);
-    if (!cpuPreproc_.initialize(config_)) {
+    if (!preproc_.configure(config_)) {
         return false;
     }
 
@@ -113,11 +114,11 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
 
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "MMA_S25_Ultra_EVM";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.pEngineName = "Adreno830ComputeEVM";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_1;
+    appInfo.pApplicationName = "MMA_EVM";
+    appInfo.applicationVersion = VK_MAKE_VERSION(1, 1, 0);
+    appInfo.pEngineName = "VulkanComputeEVM";
+    appInfo.engineVersion = VK_MAKE_VERSION(1, 1, 0);
+    appInfo.apiVersion = VK_API_VERSION_1_0;
 
     VkInstanceCreateInfo instInfo{};
     instInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -137,10 +138,26 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
     std::vector<VkPhysicalDevice> devices(devCount);
     vkEnumeratePhysicalDevices(instance_, &devCount, devices.data());
 
-    // Prefer Qualcomm Adreno / integrated or discrete hardware GPU over CPU software rasterizers
+    // Rank hardware GPUs (DISCRETE > INTEGRATED > VIRTUAL > OTHER) and skip CPU software drivers
+    auto rankDeviceType = [](VkPhysicalDeviceType t) -> int {
+        switch (t) {
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 4;
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 3;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
+            case VK_PHYSICAL_DEVICE_TYPE_OTHER: return 1;
+            default: return 0; // VK_PHYSICAL_DEVICE_TYPE_CPU skipped
+        }
+    };
+
+    int bestRank = 0;
+    VkPhysicalDeviceProperties bestProps{};
     for (VkPhysicalDevice candidate : devices) {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(candidate, &props);
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
+
+        const int rank = rankDeviceType(props.deviceType);
+        if (rank <= bestRank) continue;
 
         uint32_t qCount = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(candidate, &qCount, nullptr);
@@ -152,17 +169,65 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
                 physicalDevice_ = candidate;
                 computeQueueFamilyIdx_ = q;
                 deviceName_ = props.deviceName;
+                bestProps = props;
+                bestRank = rank;
                 break;
             }
-        }
-        if (physicalDevice_ != VK_NULL_HANDLE &&
-            props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
-            break;
         }
     }
 
     if (physicalDevice_ == VK_NULL_HANDLE) {
-        ALOGW("No Vulkan compute queue found");
+        ALOGW("No hardware Vulkan compute GPU found (CPU software drivers skipped)");
+        release();
+        return false;
+    }
+
+    // Validate compute limits for 8x8 workgroups, push constants, and level-0 storage buffer size
+    const VkDeviceSize level0Bytes = static_cast<VkDeviceSize>(config_.outWidth) *
+                                     static_cast<VkDeviceSize>(config_.outHeight) *
+                                     sizeof(float) * 4;
+    if (bestProps.limits.maxComputeWorkGroupInvocations < 64 ||
+        bestProps.limits.maxComputeWorkGroupSize[0] < 8 ||
+        bestProps.limits.maxComputeWorkGroupSize[1] < 8 ||
+        bestProps.limits.maxPushConstantsSize < sizeof(IirAmplifyPC) ||
+        level0Bytes > bestProps.limits.maxStorageBufferRange) {
+        ALOGW("Vulkan GPU %s limits insufficient for %dx%d compute EVM; falling back to OpenCV CPU",
+              deviceName_.c_str(), config_.outWidth, config_.outHeight);
+        release();
+        return false;
+    }
+
+    nonCoherentAtomSize_ = std::max<VkDeviceSize>(1, bestProps.limits.nonCoherentAtomSize);
+
+    // Verify total pyramid memory fits comfortably within 45% of largest DEVICE_LOCAL heap
+    VkDeviceSize totalPyramidBytes = 0;
+    {
+        int lw = config_.outWidth;
+        int lh = config_.outHeight;
+        const int L = config_.pyramidLevels;
+        for (int l = 0; l <= L; ++l) {
+            const VkDeviceSize b = static_cast<VkDeviceSize>(lw) *
+                                   static_cast<VkDeviceSize>(lh) *
+                                   sizeof(float) * 4;
+            // gaussBufs_ has L+1 levels; lap, state1, state2, magLap, recon each have L levels
+            totalPyramidBytes += (l < L) ? (b * 6) : b;
+            lw = std::max(2, (lw + 1) / 2);
+            lh = std::max(2, (lh + 1) / 2);
+        }
+    }
+
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
+    VkDeviceSize maxDeviceLocalHeap = 0;
+    for (uint32_t i = 0; i < memProps.memoryHeapCount; ++i) {
+        if (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            maxDeviceLocalHeap = std::max(maxDeviceLocalHeap, memProps.memoryHeaps[i].size);
+        }
+    }
+    if (maxDeviceLocalHeap > 0 && totalPyramidBytes > (maxDeviceLocalHeap * 45) / 100) {
+        ALOGW("Vulkan pyramid (%llu MB) exceeds 45%% of DEVICE_LOCAL heap (%llu MB); using OpenCV CPU",
+              static_cast<unsigned long long>(totalPyramidBytes / (1024 * 1024)),
+              static_cast<unsigned long long>(maxDeviceLocalHeap / (1024 * 1024)));
         release();
         return false;
     }
@@ -342,22 +407,45 @@ bool VulkanEvmEngine::createBuffer(
 
     bool found = false;
     uint32_t memTypeIdx = 0;
-    // On Adreno 830 UMA, try DEVICE_LOCAL | props first for zero-copy unified memory performance
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
+
     if (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        // 1. Prefer unified DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (zero-copy mobile UMA)
         memTypeIdx = findMemoryType(
             memReq.memoryTypeBits,
-            props | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             &found
         );
-    }
-    if (!found) {
+        // 2. Fallback: HOST_VISIBLE | HOST_COHERENT
+        if (!found) {
+            memTypeIdx = findMemoryType(
+                memReq.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                &found
+            );
+        }
+        // 3. Fallback: non-coherent HOST_VISIBLE (explicit flush/invalidate on submit/readback)
+        if (!found) {
+            memTypeIdx = findMemoryType(
+                memReq.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                &found
+            );
+        }
+    } else {
         memTypeIdx = findMemoryType(memReq.memoryTypeBits, props, &found);
     }
+
     if (!found) {
         vkDestroyBuffer(device_, out.buffer, nullptr);
         out.buffer = VK_NULL_HANDLE;
         return false;
     }
+
+    out.isCoherent = (memProps.memoryTypes[memTypeIdx].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 
     VkMemoryAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -421,15 +509,14 @@ bool VulkanEvmEngine::allocatePyramidBuffersAndDescriptors() {
     reconBufs_.resize(L);
 
     constexpr VkBufferUsageFlags kStorageUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    constexpr VkMemoryPropertyFlags kHostCoherent =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkMemoryPropertyFlags kHostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     constexpr VkMemoryPropertyFlags kDeviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
     for (int l = 0; l <= L; ++l) {
         const VkDeviceSize bytes = static_cast<VkDeviceSize>(levelDims_[l].width) *
                                    static_cast<VkDeviceSize>(levelDims_[l].height) *
                                    sizeof(float) * 4;
-        const VkMemoryPropertyFlags gProps = (l == 0) ? kHostCoherent : kDeviceLocal;
+        const VkMemoryPropertyFlags gProps = (l == 0) ? kHostVisible : kDeviceLocal;
         if (!createBuffer(bytes, kStorageUsage, gProps, gaussBufs_[l])) return false;
 
         if (l < L) {
@@ -437,7 +524,7 @@ bool VulkanEvmEngine::allocatePyramidBuffersAndDescriptors() {
             if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, state1Bufs_[l])) return false;
             if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, state2Bufs_[l])) return false;
             if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, magLapBufs_[l])) return false;
-            const VkMemoryPropertyFlags rProps = (l == 0) ? kHostCoherent : kDeviceLocal;
+            const VkMemoryPropertyFlags rProps = (l == 0) ? kHostVisible : kDeviceLocal;
             if (!createBuffer(bytes, kStorageUsage, rProps, reconBufs_[l])) return false;
         }
     }
@@ -509,9 +596,9 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
     const int outW = config_.outWidth;
     const int outH = config_.outHeight;
 
-    // 1. Normalize rotation / 4K ROI crop / target resolution & pack float4 into unified mapped gaussBufs_[0]
+    // 1. Normalize rotation / ROI crop / target resolution & pack float4 into mapped gaussBufs_[0]
     cv::Mat y8, uHalf8, vHalf8;
-    cpuPreproc_.preprocessI420ToPlanes(inI420, y8, uHalf8, vHalf8);
+    preproc_.preprocessI420ToPlanes(inI420, y8, uHalf8, vHalf8);
     cv::resize(uHalf8, fullU8_, cv::Size(outW, outH), 0, 0, cv::INTER_LINEAR);
     cv::resize(vHalf8, fullV8_, cv::Size(outW, outH), 0, 0, cv::INTER_LINEAR);
 
@@ -532,6 +619,15 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
             }
         }
     });
+
+    if (!gaussBufs_[0].isCoherent) {
+        VkMappedMemoryRange flushRange{};
+        flushRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        flushRange.memory = gaussBufs_[0].memory;
+        flushRange.offset = 0;
+        flushRange.size = VK_WHOLE_SIZE;
+        vkFlushMappedMemoryRanges(device_, 1, &flushRange);
+    }
 
     // 2. Record single command buffer executing all pyramid + DF2T IIR + reconstruction dispatches
     vkResetCommandBuffer(commandBuffer_, 0);
@@ -566,7 +662,7 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
         };
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutDown_, 0, 1, &setsDown_[l], 0, nullptr);
         vkCmdPushConstants(commandBuffer_, pipeLayoutDown_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.dstW, 16), divUp(pc.dstH, 4), 1);
+        vkCmdDispatch(commandBuffer_, divUp(pc.dstW, 8), divUp(pc.dstH, 8), 1);
         cmdComputeBarrier(commandBuffer_);
     }
 
@@ -581,7 +677,7 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
         };
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutLap_, 0, 1, &setsLap_[l], 0, nullptr);
         vkCmdPushConstants(commandBuffer_, pipeLayoutLap_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.fineW, 16), divUp(pc.fineH, 4), 1);
+        vkCmdDispatch(commandBuffer_, divUp(pc.fineW, 8), divUp(pc.fineH, 8), 1);
     }
     cmdComputeBarrier(commandBuffer_);
 
@@ -601,7 +697,7 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
         };
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutIir_, 0, 1, &setsIir_[l], 0, nullptr);
         vkCmdPushConstants(commandBuffer_, pipeLayoutIir_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.width, 16), divUp(pc.height, 4), 1);
+        vkCmdDispatch(commandBuffer_, divUp(pc.width, 8), divUp(pc.height, 8), 1);
     }
     cmdComputeBarrier(commandBuffer_);
 
@@ -617,7 +713,7 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
         };
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutUpAdd_, 0, 1, &setsUpAdd_[l], 0, nullptr);
         vkCmdPushConstants(commandBuffer_, pipeLayoutUpAdd_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.fineW, 16), divUp(pc.fineH, 4), 1);
+        vkCmdDispatch(commandBuffer_, divUp(pc.fineW, 8), divUp(pc.fineH, 8), 1);
         cmdComputeBarrier(commandBuffer_);
     }
 
@@ -651,7 +747,16 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
 
     isFirstFrame_ = false;
 
-    // 3. Read back reconstructed unified mapped buffer -> packed planar I420
+    if (!reconBufs_[0].isCoherent) {
+        VkMappedMemoryRange invRange{};
+        invRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        invRange.memory = reconBufs_[0].memory;
+        invRange.offset = 0;
+        invRange.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(device_, 1, &invRange);
+    }
+
+    // 3. Read back reconstructed mapped buffer -> packed planar I420
     const auto* mappedOut = static_cast<const float*>(reconBufs_[0].mapped);
     outY8_.create(outH, outW, CV_8UC1);
     outUFull8_.create(outH, outW, CV_8UC1);

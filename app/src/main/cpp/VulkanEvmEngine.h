@@ -1,8 +1,9 @@
 #pragma once
 
 #include "EvmTypes.h"
+#include "I420FramePreprocessor.h"
 #include "IirBandpassFilter.h"
-#include "OpenCvEvmEngine.h"
+#include <opencv2/core.hpp>
 #include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -10,14 +11,14 @@
 namespace mma {
 
 /**
- * Headless Vulkan 1.3 Compute Shader EVM Engine targeting the Qualcomm Adreno 830 GPU
- * (Snapdragon 8 Elite on Samsung Galaxy S25 Ultra).
+ * Headless portable Vulkan 1.0+ Compute Shader EVM Engine for mobile GPUs
+ * (Adreno, Mali, Immortalis, Xclipse, PowerVR, etc.).
  *
- * - Uses 16x4 (64-thread) workgroups tailored to Adreno wave64 execution.
- * - Keeps Direct Form II Transposed (DF2T) 2nd-order Butterworth IIR state pyramids (s1, s2)
- *   permanently resident in DEVICE_LOCAL GPU memory across the entire video stream.
- * - Chains all pyramid downsamples, Laplacian subtractions, IIR bandpass updates, and
- *   reconstruction passes into a single VkQueueSubmit per frame.
+ * - Uses 8x8 (64-thread) workgroups for broad GPU compatibility and 2D cache locality.
+ * - Skips CPU software Vulkan implementations (e.g., SwiftShader) and validates device
+ *   limits plus DEVICE_LOCAL memory budget before allocation.
+ * - Supports both coherent and non-coherent HOST_VISIBLE memory safely.
+ * - Uses lightweight I420FramePreprocessor with zero duplicate CPU pyramid RAM.
  */
 class VulkanEvmEngine {
 public:
@@ -40,6 +41,7 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceSize sizeBytes = 0;
         void* mapped = nullptr;
+        bool isCoherent = true;
     };
 
     struct LevelDims {
@@ -61,9 +63,10 @@ private:
     bool isFirstFrame_ = true;
     bool initialized_ = false;
     std::string deviceName_ = "Unavailable";
+    VkDeviceSize nonCoherentAtomSize_ = 64;
 
-    // Reuses OpenCvEvmEngine's fast rotation/crop/resize pre-step & UV half-plane scratch
-    OpenCvEvmEngine cpuPreproc_{};
+    // Lightweight rotation/crop/resize helper (zero pyramid allocations)
+    I420FramePreprocessor preproc_{};
     cv::Mat fullU8_, fullV8_;
     cv::Mat outY8_, outUFull8_, outVFull8_, outUHalf8_, outVHalf8_;
 

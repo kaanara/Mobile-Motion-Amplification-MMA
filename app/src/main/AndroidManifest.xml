@@ -2,12 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Camera & High-Speed Pro Recording -->
+    <!-- Camera & High-Speed Video Capture -->
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Foreground WorkManager EVM Video Processing on Android 14/15 -->
+    <!-- Foreground WorkManager EVM Video Processing on Android 14 (dataSync) / Android 15+ (mediaProcessing) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -45,10 +45,10 @@
             </intent-filter>
         </activity>
 
-        <!-- Declare WorkManager's SystemForegroundService with mediaProcessing foregroundServiceType for API 35 -->
+        <!-- Declare WorkManager's SystemForegroundService for API 34 (dataSync) and API 35+ (mediaProcessing) -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
-            android:foregroundServiceType="mediaProcessing"
+            android:foregroundServiceType="dataSync|mediaProcessing"
             tools:node="merge" />
 
         <provider

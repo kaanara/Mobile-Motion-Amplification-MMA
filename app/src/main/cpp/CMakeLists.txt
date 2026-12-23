@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Ensure OpenCV Android SDK root OpenCVConfig.cmake resolves abi-arm64-v8a across all CMake versions
+# Ensure OpenCV Android SDK root OpenCVConfig.cmake resolves the active ABI across all CMake versions
 if(NOT DEFINED ANDROID_NDK_ABI_NAME)
     set(ANDROID_NDK_ABI_NAME "${ANDROID_ABI}")
 endif()
@@ -48,13 +48,13 @@ foreach(SHADER_NAME IN LISTS COMPUTE_SHADERS)
         OUTPUT "${OUT_INC}"
         COMMAND "${NDK_GLSLC_EXECUTABLE}"
                 -fshader-stage=compute
-                --target-env=vulkan1.1
+                --target-env=vulkan1.0
                 -mfmt=num
                 -O
                 "${SRC_COMP}"
                 -o "${OUT_INC}"
         DEPENDS "${SRC_COMP}"
-        COMMENT "Compiling Adreno 830 Vulkan compute shader ${SHADER_NAME}.comp -> SPIR-V"
+        COMMENT "Compiling portable Vulkan 1.0+ compute shader ${SHADER_NAME}.comp -> SPIR-V"
         VERBATIM
     )
     list(APPEND GENERATED_SPV_HEADERS "${OUT_INC}")
@@ -65,6 +65,7 @@ add_custom_target(mma_vulkan_shaders DEPENDS ${GENERATED_SPV_HEADERS})
 add_library(
     mma_evm
     SHARED
+    I420FramePreprocessor.cpp
     OpenCvEvmEngine.cpp
     VulkanEvmEngine.cpp
     FftSpectrumAnalyzer.cpp
@@ -81,12 +82,14 @@ target_include_directories(
     ${OpenCV_INCLUDE_DIRS}
 )
 
-# 16 KB ELF segment alignment for Android 15+ (Galaxy S25 Ultra / API 35 compatibility)
-target_link_options(
-    mma_evm
-    PRIVATE
-    "-Wl,-z,max-page-size=16384"
-)
+# 16 KB ELF segment alignment for 64-bit ABIs (Android 15+ page-size compatibility)
+if(ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64")
+    target_link_options(
+        mma_evm
+        PRIVATE
+        "-Wl,-z,max-page-size=16384"
+    )
+endif()
 
 target_link_libraries(
     mma_evm

@@ -25,22 +25,22 @@ val openCvSdkRoot: File = run {
 val openCvJniDir = File(openCvSdkRoot, "sdk/native/jni")
 
 android {
-    namespace = "com.mma.s25ultra"
+    namespace = "com.mma.motionamp"
     compileSdk = 35
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "com.mma.s25ultra"
+        applicationId = "com.mma.motionamp"
         minSdk = 29
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0.0-s25ultra"
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // Optimized specifically for Galaxy S25 Ultra (Snapdragon 8 Elite 64-bit ARMv9)
-            abiFilters += listOf("arm64-v8a")
+            // Broad Android compatibility: 64-bit & 32-bit ARM phones plus x86_64 emulators
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
 
         externalNativeBuild {

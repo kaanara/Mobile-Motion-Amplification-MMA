@@ -1,1 +1,1 @@
--keep class com.mma.s25ultra.nativebridge.** { *; }
+-keep class com.mma.motionamp.nativebridge.** { *; }

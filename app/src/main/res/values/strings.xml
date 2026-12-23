@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">MMA S25 Ultra</string>
+    <string name="app_name">Motion Amplifier</string>
     <string name="notif_channel_name">Motion Amplification Processing</string>
     <string name="notif_channel_desc">Live progress for offline Eulerian Video Magnification</string>
 </resources>
