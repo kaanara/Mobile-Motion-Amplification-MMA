@@ -5,19 +5,31 @@ import android.view.MotionEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,11 +61,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mma.motionamp.domain.model.RoiMode
 import com.mma.motionamp.domain.model.RoiSelection
+import com.mma.motionamp.domain.model.VibrationHeatmapResult
 import com.mma.motionamp.ui.theme.AmberPeak
+import com.mma.motionamp.ui.theme.CrimsonRec
 import com.mma.motionamp.ui.theme.CyanContainer
 import com.mma.motionamp.ui.theme.CyanPrimary
 import com.mma.motionamp.ui.theme.EmeraldLock
+import com.mma.motionamp.ui.theme.MutedText
 import com.mma.motionamp.ui.theme.SubtleBorder
+import com.mma.motionamp.ui.theme.Surface2
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -65,23 +81,24 @@ private enum class BoxDragMode {
 }
 
 /**
- * Device-agnostic precision ROI selector over the upright first video frame.
- *
- * - First-class finger touch UX: draggable L-bracket corner handles, move-box drag inside the
- *   ROI, drag-outside to draw a fresh box, parent scroll-lock during drags, and a 48dp-offset
- *   floating 4× loupe so your thumb never obscures the target.
- * - Automatic stylus enhancement: detects any Android stylus (`TOOL_TYPE_STYLUS` / `ERASER`)
- *   with hover reticle tracking and a tighter 24dp loupe offset.
+ * Device-agnostic precision ROI selector with Auto-Vibration Heatmap thermal overlay,
+ * draggable L-bracket handles, finger + stylus 4× loupe, and parent scroll-lock.
  */
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun PrecisionRoiCanvas(
     firstFrameBitmap: Bitmap?,
     uprightWidth: Int,
     uprightHeight: Int,
     roiSelection: RoiSelection,
+    heatmapResult: VibrationHeatmapResult?,
+    showHeatmapOverlay: Boolean,
+    isScanningHeatmap: Boolean,
+    heatmapProgress: Float,
     onRoiModeChange: (RoiMode) -> Unit,
     onRoiChange: (RoiSelection) -> Unit,
+    onScanHeatmap: () -> Unit,
+    onToggleHeatmap: (Boolean) -> Unit,
     onDragActiveChange: (Boolean) -> Unit = {}
 ) {
     val imageBitmap = remember(firstFrameBitmap) { firstFrameBitmap?.asImageBitmap() }
@@ -108,46 +125,127 @@ fun PrecisionRoiCanvas(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 RoiMode.entries.forEach { mode ->
                     FilterChip(
                         selected = roiSelection.mode == mode,
                         onClick = { onRoiModeChange(mode) },
-                        label = { Text(mode.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                        label = { Text(mode.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = CyanContainer,
                             selectedLabelColor = CyanPrimary
                         )
                     )
                 }
+
+                // Auto-Vibration Hotspot Heatmap button
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.CenterVertically)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !isScanningHeatmap) { onScanHeatmap() },
+                    color = AmberPeak.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, AmberPeak.copy(alpha = 0.65f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LocalFireDepartment,
+                            contentDescription = null,
+                            tint = AmberPeak,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (isScanningHeatmap) "Scanning..." else "Auto-ROI",
+                            color = AmberPeak,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
-            Surface(
-                color = if (lastStylusDetected) {
-                    EmeraldLock.copy(alpha = 0.16f)
-                } else {
-                    CyanPrimary.copy(alpha = 0.12f)
-                },
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (lastStylusDetected) EmeraldLock.copy(alpha = 0.65f) else SubtleBorder
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = if (lastStylusDetected) "STYLUS PRECISION" else "TOUCH + 4× LOUPE",
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    color = if (lastStylusDetected) EmeraldLock else CyanPrimary,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                )
+                if (heatmapResult != null) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onToggleHeatmap(!showHeatmapOverlay) },
+                        color = if (showHeatmapOverlay) AmberPeak.copy(alpha = 0.2f) else Surface2,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (showHeatmapOverlay) AmberPeak else SubtleBorder
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (showHeatmapOverlay) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                contentDescription = "Toggle Heatmap",
+                                tint = if (showHeatmapOverlay) AmberPeak else MutedText,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "Map",
+                                color = if (showHeatmapOverlay) AmberPeak else MutedText,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    color = if (lastStylusDetected) {
+                        EmeraldLock.copy(alpha = 0.16f)
+                    } else {
+                        CyanPrimary.copy(alpha = 0.12f)
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (lastStylusDetected) EmeraldLock.copy(alpha = 0.65f) else SubtleBorder
+                    )
+                ) {
+                    Text(
+                        text = if (lastStylusDetected) "STYLUS" else "4× LOUPE",
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                        color = if (lastStylusDetected) EmeraldLock else CyanPrimary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
+        }
+
+        if (isScanningHeatmap) {
+            LinearProgressIndicator(
+                progress = { heatmapProgress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = AmberPeak,
+                trackColor = Surface2
+            )
         }
 
         Box(
@@ -310,7 +408,30 @@ fun PrecisionRoiCanvas(
                     )
                 }
 
-                // 2. Active ROI Box (with L-bracket corners) or Crosshair
+                // 2. Optional Auto-Vibration Thermal Heatmap Overlay
+                if (heatmapResult != null && showHeatmapOverlay) {
+                    val tileW = cw / heatmapResult.cols.toFloat()
+                    val tileH = ch / heatmapResult.rows.toFloat()
+                    for (ty in 0 until heatmapResult.rows) {
+                        for (tx in 0 until heatmapResult.cols) {
+                            val score = heatmapResult.scoreAt(tx, ty)
+                            if (score >= 0.16f) {
+                                val heatColor = when {
+                                    score < 0.45f -> CyanPrimary.copy(alpha = score * 0.45f)
+                                    score < 0.75f -> AmberPeak.copy(alpha = score * 0.50f)
+                                    else -> CrimsonRec.copy(alpha = (score * 0.55f).coerceAtMost(0.62f))
+                                }
+                                drawRect(
+                                    color = heatColor,
+                                    topLeft = Offset(tx * tileW, ty * tileH),
+                                    size = Size(tileW, tileH)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. Active ROI Box (with L-bracket corners) or Crosshair
                 val clean = roiSelection.normalized()
                 if (clean.mode == RoiMode.BOX) {
                     val left = clean.normLeft * cw
@@ -319,7 +440,7 @@ fun PrecisionRoiCanvas(
                     val bottom = clean.normBottom * ch
 
                     drawRect(
-                        color = CyanPrimary.copy(alpha = 0.14f),
+                        color = CyanPrimary.copy(alpha = 0.12f),
                         topLeft = Offset(left, top),
                         size = Size(right - left, bottom - top)
                     )
@@ -330,7 +451,6 @@ fun PrecisionRoiCanvas(
                         style = Stroke(width = 1.6.dp.toPx())
                     )
 
-                    // Precision L-bracket corner handles
                     val bracketLen = min(14.dp.toPx(), min((right - left) * 0.35f, (bottom - top) * 0.35f))
                     val strokeW = 3.2.dp.toPx()
                     drawLine(AmberPeak, Offset(left, top), Offset(left + bracketLen, top), strokeW)
@@ -342,7 +462,6 @@ fun PrecisionRoiCanvas(
                     drawLine(AmberPeak, Offset(right, bottom), Offset(right - bracketLen, bottom), strokeW)
                     drawLine(AmberPeak, Offset(right, bottom), Offset(right, bottom - bracketLen), strokeW)
 
-                    // Corner touch targets
                     val handleR = 4.dp.toPx()
                     listOf(
                         Offset(left, top), Offset(right, top),
@@ -364,7 +483,7 @@ fun PrecisionRoiCanvas(
                     drawLine(CyanPrimary, Offset(cx, cy - arm), Offset(cx, cy + arm), 2.dp.toPx())
                 }
 
-                // 3. Floating 4× Magnified Loupe (larger vertical clearance for finger touch)
+                // 4. Floating 4× Magnified Loupe
                 val pNorm = pointerNorm
                 if (isPointerActiveOrHovering && pNorm != null && imageBitmap != null &&
                     imageBitmap.width >= 16 && imageBitmap.height >= 16
@@ -421,7 +540,7 @@ fun PrecisionRoiCanvas(
                 }
             }
 
-            // Bottom coordinate telemetry readout
+            // Bottom telemetry readout
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -429,12 +548,16 @@ fun PrecisionRoiCanvas(
                 color = Color.Black.copy(alpha = 0.74f),
                 shape = RoundedCornerShape(8.dp)
             ) {
-                val readout = if (roiSelection.mode == RoiMode.BOX) {
-                    "ROI ${alignedCrop.width}×${alignedCrop.height} px • Drag corners or inside"
-                } else {
-                    val px = (roiSelection.normCenterX * uprightWidth).roundToInt()
-                    val py = (roiSelection.normCenterY * uprightHeight).roundToInt()
-                    "Probe ($px, $py) px • Patch ${alignedCrop.width}×${alignedCrop.height}"
+                val readout = when {
+                    heatmapResult != null && showHeatmapOverlay ->
+                        "Hotspot: ${"%.1f".format(heatmapResult.peakFrequencyHz)} Hz (+${"%.1f".format(heatmapResult.peakSnrDb)} dB) • ROI ${alignedCrop.width}×${alignedCrop.height}"
+                    roiSelection.mode == RoiMode.BOX ->
+                        "ROI ${alignedCrop.width}×${alignedCrop.height} px • Drag corners or inside"
+                    else -> {
+                        val px = (roiSelection.normCenterX * uprightWidth).roundToInt()
+                        val py = (roiSelection.normCenterY * uprightHeight).roundToInt()
+                        "Probe ($px, $py) px • Patch ${alignedCrop.width}×${alignedCrop.height}"
+                    }
                 }
                 Text(
                     text = readout,

@@ -7,8 +7,8 @@ namespace mma {
 
 /**
  * Lightweight planar I420 preprocessor that normalizes rotation, optional ROI crop,
- * and target resolution scaling without allocating any pyramid buffers.
- * Shared by both VulkanEvmEngine and OpenCvEvmEngine to eliminate duplicate RAM usage.
+ * target resolution scaling, and optional edge-preserving spatial denoising without
+ * allocating any pyramid buffers.
  */
 class I420FramePreprocessor {
 public:
@@ -24,6 +24,7 @@ public:
 private:
     EvmConfig config_{};
     cv::Mat rotY_, rotU_, rotV_;
+    cv::Mat blurY_, denoiseY_, denoiseU_, denoiseV_;
 };
 
 } // namespace mma

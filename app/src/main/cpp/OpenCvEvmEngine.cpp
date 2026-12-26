@@ -21,7 +21,8 @@ bool OpenCvEvmEngine::initialize(const EvmConfig& config) {
         config_.outHeight,
         config_.pyramidLevels,
         config_.alpha,
-        config_.lambdaCutoff
+        config_.lambdaCutoff,
+        config_.denoiseStrength
     );
 
     const int L = config_.pyramidLevels;
@@ -88,15 +89,22 @@ bool OpenCvEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
         cv::subtract(gaussPyr_[l], upScratch_[l], lapPyr_[l]);
     }
 
-    // 2. Temporal 2nd-order Butterworth DF2T Bandpass IIR Filter + Spatial Wavelength Amplification
+    // 2. Temporal 2nd-order Butterworth DF2T Bandpass IIR + Coring Denoise + Spatial Amplification
     const float b0 = biquad_.b0;
     const float a1 = biquad_.a1;
     const float a2 = biquad_.a2;
     const bool firstFrame = isFirstFrame_;
+    const int denoiseStrength = config_.denoiseStrength;
+    const float effChromaAtten = IirBandpassFilter::effectiveChromaAttenuation(
+        config_.chromaAttenuation, denoiseStrength
+    );
+    const float maxDelta = IirBandpassFilter::computeMaxDelta(denoiseStrength);
 
     for (int l = 0; l < L; ++l) {
         const float alphaY = levelAlphas_[l];
-        const float alphaChroma = alphaY * config_.chromaAttenuation;
+        const float alphaChroma = alphaY * effChromaAtten;
+        const float coringY = IirBandpassFilter::computeCoringThresholdY(l, denoiseStrength);
+        const float coringChroma = coringY * 1.35f;
 
         cv::Mat& lap = lapPyr_[l];
         cv::Mat& s1Mat = state1Pyr_[l];
@@ -132,7 +140,10 @@ bool OpenCvEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
                         ps2[base + ch] = (-b0 * x) - a2 * y;
 
                         const float gain = (ch == 0) ? alphaY : alphaChroma;
-                        const float delta = std::clamp(gain * y, -0.65f, 0.65f);
+                        const float tau = (ch == 0) ? coringY : coringChroma;
+                        const float delta = IirBandpassFilter::applyTemporalCoringAndSoftClip(
+                            y, gain, tau, maxDelta
+                        );
                         pout[base + ch] = x + delta;
                     }
                 }

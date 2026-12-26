@@ -9,7 +9,7 @@ struct EvmConfig {
     int srcWidth = 1920;
     int srcHeight = 1080;
     int rotationDegrees = 0;   // 0, 90, 180, 270 clockwise to upright
-    bool enableCrop = false;   // true in 4K ROI Crop mode
+    bool enableCrop = false;   // true in native ROI Crop mode
     int cropLeft = 0;          // in upright pixel coordinates
     int cropTop = 0;
     int cropWidth = 0;
@@ -23,6 +23,7 @@ struct EvmConfig {
     int pyramidLevels = 4;     // 3..5
     float chromaAttenuation = 0.15f;
     float lambdaCutoff = 16.0f;
+    int denoiseStrength = 1;   // 0 = Off, 1 = Balanced, 2 = Strong
     bool preferVulkan = true;
 };
 
@@ -44,6 +45,12 @@ struct FftSpectrumOutput {
     std::vector<float> topHarmonicHz;
     std::vector<float> topHarmonicDb;
     std::vector<float> topHarmonicNorm;
+};
+
+struct HeatmapTileOutput {
+    float score = 0.0f;
+    float dominantHz = 0.0f;
+    float snrDb = 0.0f;
 };
 
 } // namespace mma

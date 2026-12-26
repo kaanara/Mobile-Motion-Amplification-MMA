@@ -1,6 +1,7 @@
 #include "I420FramePreprocessor.h"
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
+#include <cmath>
 
 namespace mma {
 
@@ -79,16 +80,61 @@ void I420FramePreprocessor::preprocessI420ToPlanes(
         roiV = upV(cv::Rect(left / 2, top / 2, cw / 2, ch / 2));
     }
 
+    cv::Mat workY, workU, workV;
     if (roiY.cols == config_.outWidth && roiY.rows == config_.outHeight) {
-        outY8 = roiY;
-        outU8 = roiU;
-        outV8 = roiV;
+        workY = roiY;
+        workU = roiU;
+        workV = roiV;
     } else {
         const int interp = (config_.outWidth < roiY.cols) ? cv::INTER_AREA : cv::INTER_LINEAR;
-        cv::resize(roiY, outY8, cv::Size(config_.outWidth, config_.outHeight), 0, 0, interp);
-        cv::resize(roiU, outU8, cv::Size(config_.outWidth / 2, config_.outHeight / 2), 0, 0, interp);
-        cv::resize(roiV, outV8, cv::Size(config_.outWidth / 2, config_.outHeight / 2), 0, 0, interp);
+        cv::resize(roiY, workY, cv::Size(config_.outWidth, config_.outHeight), 0, 0, interp);
+        cv::resize(roiU, workU, cv::Size(config_.outWidth / 2, config_.outHeight / 2), 0, 0, interp);
+        cv::resize(roiV, workV, cv::Size(config_.outWidth / 2, config_.outHeight / 2), 0, 0, interp);
     }
+
+    if (config_.denoiseStrength <= 0) {
+        outY8 = workY;
+        outU8 = workU;
+        outV8 = workV;
+        return;
+    }
+
+    // Stage 1: Fast edge-preserving spatial pre-filter on luma + gentle Gaussian smoothing on chroma
+    const int kSize = (config_.denoiseStrength >= 2) ? 5 : 3;
+    const double sigmaY = (config_.denoiseStrength >= 2) ? 1.15 : 0.75;
+    const double sigmaUv = (config_.denoiseStrength >= 2) ? 1.25 : 0.85;
+    const float edgeThresh = (config_.denoiseStrength >= 2) ? 20.0f : 12.0f;
+    const float maxBlend = (config_.denoiseStrength >= 2) ? 0.76f : 0.52f;
+
+    cv::GaussianBlur(workU, denoiseU_, cv::Size(kSize, kSize), sigmaUv);
+    cv::GaussianBlur(workV, denoiseV_, cv::Size(kSize, kSize), sigmaUv);
+    cv::GaussianBlur(workY, blurY_, cv::Size(kSize, kSize), sigmaY);
+
+    denoiseY_.create(workY.rows, workY.cols, CV_8UC1);
+    const int cols = workY.cols;
+    cv::parallel_for_(cv::Range(0, workY.rows), [&](const cv::Range& range) {
+        for (int r = range.start; r < range.end; ++r) {
+            const uint8_t* ps = workY.ptr<uint8_t>(r);
+            const uint8_t* pb = blurY_.ptr<uint8_t>(r);
+            uint8_t* pd = denoiseY_.ptr<uint8_t>(r);
+            for (int c = 0; c < cols; ++c) {
+                const float s = static_cast<float>(ps[c]);
+                const float b = static_cast<float>(pb[c]);
+                const float diff = std::abs(s - b);
+                if (diff >= edgeThresh) {
+                    pd[c] = ps[c];
+                } else {
+                    const float w = maxBlend * (1.0f - diff / edgeThresh);
+                    const float clean = s + w * (b - s);
+                    pd[c] = static_cast<uint8_t>(std::clamp(clean + 0.5f, 0.0f, 255.0f));
+                }
+            }
+        }
+    });
+
+    outY8 = denoiseY_;
+    outU8 = denoiseU_;
+    outV8 = denoiseV_;
 }
 
 } // namespace mma

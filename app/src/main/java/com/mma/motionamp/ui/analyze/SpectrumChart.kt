@@ -294,7 +294,7 @@ fun SpectrumChartCard(
                 }
             } else {
                 Text(
-                    text = "Position the ROI box or crosshair over a vibrating edge above, then tap Analyze Hz to measure oscillation frequency up to ${"%.0f".format(nyquistHz)} Hz.",
+                    text = "Tap Auto-ROI above or place the ROI over a vibrating target, then tap Analyze Hz to measure oscillation frequency up to ${"%.0f".format(nyquistHz)} Hz.",
                     style = MaterialTheme.typography.bodySmall
                 )
             }

@@ -3,6 +3,25 @@ package com.mma.motionamp.domain.model
 import kotlin.math.max
 import kotlin.math.min
 
+enum class DenoiseStrength(
+    val level: Int,
+    val label: String,
+    val subtitle: String
+) {
+    OFF(0, "Off", "Raw linear gain"),
+    BALANCED(1, "Balanced", "Noise coring"),
+    STRONG(2, "Strong", "Low-light / 240fps")
+}
+
+enum class AnalysisPresetMode(
+    val label: String,
+    val minSearchHz: Float
+) {
+    MECHANICAL("Mechanical", 0.8f),
+    BIO_PULSE("Pulse (BPM)", 0.75f),
+    BIO_BREATHING("Breathing", 0.12f)
+}
+
 enum class ProcessingResolutionMode(
     val label: String,
     val subtitle: String,
@@ -32,6 +51,7 @@ data class EvmParams(
     val pyramidLevels: Int = 4,
     val resolutionMode: ProcessingResolutionMode = ProcessingResolutionMode.BALANCED_1080P,
     val useVulkanCompute: Boolean = true,
+    val denoiseStrength: DenoiseStrength = DenoiseStrength.BALANCED,
     val chromaAttenuation: Float = 0.15f,
     val spatialLambdaCutoff: Float = 16.0f,
     val bakeSlowMo30FpsOnExport: Boolean = false
@@ -39,9 +59,9 @@ data class EvmParams(
     fun clampedToVideoFps(videoFps: Float): EvmParams {
         val safeFps = videoFps.coerceAtLeast(10.0f)
         val nyquistMax = max(1.5f, (safeFps * 0.5f) - 0.5f)
-        val minAllowed = 0.2f
-        val clampedLow = lowHz.coerceIn(minAllowed, max(minAllowed, nyquistMax - 0.5f))
-        val clampedHigh = highHz.coerceIn(min(nyquistMax, clampedLow + 0.5f), nyquistMax)
+        val minAllowed = 0.15f
+        val clampedLow = lowHz.coerceIn(minAllowed, max(minAllowed, nyquistMax - 0.35f))
+        val clampedHigh = highHz.coerceIn(min(nyquistMax, clampedLow + 0.35f), nyquistMax)
         return copy(
             lowHz = clampedLow,
             highHz = clampedHigh,

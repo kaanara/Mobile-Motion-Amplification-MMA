@@ -51,6 +51,9 @@ struct IirAmplifyPC {
     float a2;
     float alphaY;
     float alphaChroma;
+    float coringY;
+    float coringChroma;
+    float maxDelta;
 };
 
 struct PyrUpAddPC {
@@ -109,7 +112,8 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
         config_.outHeight,
         config_.pyramidLevels,
         config_.alpha,
-        config_.lambdaCutoff
+        config_.lambdaCutoff,
+        config_.denoiseStrength
     );
 
     VkApplicationInfo appInfo{};
@@ -681,10 +685,17 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
     }
     cmdComputeBarrier(commandBuffer_);
 
-    // Pass C: GPU-Resident DF2T 2nd-Order Butterworth IIR Bandpass + Spatial Amplification
+    // Pass C: GPU-Resident DF2T 2nd-Order Butterworth IIR Bandpass + Coring Denoise + Amplification
+    const int denoiseStrength = config_.denoiseStrength;
+    const float effChromaAtten = IirBandpassFilter::effectiveChromaAttenuation(
+        config_.chromaAttenuation, denoiseStrength
+    );
+    const float maxDelta = IirBandpassFilter::computeMaxDelta(denoiseStrength);
+
     vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeIir_);
     for (int l = 0; l < L; ++l) {
         const float alphaY = levelAlphas_[l];
+        const float coringY = IirBandpassFilter::computeCoringThresholdY(l, denoiseStrength);
         IirAmplifyPC pc{
             levelDims_[l].width,
             levelDims_[l].height,
@@ -693,7 +704,10 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
             biquad_.a1,
             biquad_.a2,
             alphaY,
-            alphaY * config_.chromaAttenuation
+            alphaY * effChromaAtten,
+            coringY,
+            coringY * 1.35f,
+            maxDelta
         };
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutIir_, 0, 1, &setsIir_[l], 0, nullptr);
         vkCmdPushConstants(commandBuffer_, pipeLayoutIir_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);

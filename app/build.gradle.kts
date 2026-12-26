@@ -13,6 +13,27 @@ val localProps = Properties().apply {
     }
 }
 
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+val releaseStorePath: String? = keystoreProps.getProperty("storeFile")
+    ?: System.getenv("MMA_KEYSTORE_PATH")
+val releaseStorePassword: String? = keystoreProps.getProperty("storePassword")
+    ?: System.getenv("MMA_KEYSTORE_PASSWORD")
+val releaseKeyAlias: String? = keystoreProps.getProperty("keyAlias")
+    ?: System.getenv("MMA_KEY_ALIAS")
+val releaseKeyPassword: String? = keystoreProps.getProperty("keyPassword")
+    ?: System.getenv("MMA_KEY_PASSWORD")
+val releaseKeystoreFile: File? = releaseStorePath?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+val hasReleaseSigning = releaseKeystoreFile?.exists() == true &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
 val openCvSdkRoot: File = run {
     val configured = localProps.getProperty("opencv.dir")
         ?: System.getenv("OPENCV_ANDROID_SDK")
@@ -33,8 +54,8 @@ android {
         applicationId = "com.mma.motionamp"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.1.0"
+        versionCode = 2
+        versionName = "1.2.0-beta.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -55,13 +76,31 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            ndk {
+                debugSymbolLevel = "SYMBOL_TABLE"
+            }
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isJniDebuggable = false
@@ -117,6 +156,9 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.ui)
     implementation(libs.kotlinx.coroutines.android)
+
+    implementation(libs.mlkit.face.detection)
+    implementation(libs.mlkit.genai.prompt)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

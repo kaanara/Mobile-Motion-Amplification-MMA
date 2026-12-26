@@ -10,19 +10,27 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.mma.motionamp.ai.BioRoiDetector
+import com.mma.motionamp.ai.VibrationDiagnosticsEngine
+import com.mma.motionamp.ai.VibrationHeatmapScanner
 import com.mma.motionamp.camera.DeviceLensResolver
 import com.mma.motionamp.camera.HighSpeedCamera2Controller
 import com.mma.motionamp.device.DeviceCapabilityDetector
+import com.mma.motionamp.domain.model.AnalysisPresetMode
 import com.mma.motionamp.domain.model.CapturePreset
+import com.mma.motionamp.domain.model.DenoiseStrength
 import com.mma.motionamp.domain.model.DeviceCameraLens
 import com.mma.motionamp.domain.model.DeviceCapabilityProfile
+import com.mma.motionamp.domain.model.DiagnosticInsight
 import com.mma.motionamp.domain.model.EvmParams
 import com.mma.motionamp.domain.model.EvmRenderOutput
 import com.mma.motionamp.domain.model.FftResult
+import com.mma.motionamp.domain.model.GeminiNanoStatus
 import com.mma.motionamp.domain.model.LensCategory
 import com.mma.motionamp.domain.model.ProcessingResolutionMode
 import com.mma.motionamp.domain.model.RoiMode
 import com.mma.motionamp.domain.model.RoiSelection
+import com.mma.motionamp.domain.model.VibrationHeatmapResult
 import com.mma.motionamp.domain.model.VideoClipMeta
 import com.mma.motionamp.nativebridge.NativeEvmBridge
 import com.mma.motionamp.processing.EvmProcessingWorker
@@ -60,10 +68,22 @@ data class MmaUiState(
     val activeClip: VideoClipMeta? = null,
     val isInspectingClip: Boolean = false,
 
+    val analysisMode: AnalysisPresetMode = AnalysisPresetMode.MECHANICAL,
     val roiSelection: RoiSelection = RoiSelection(),
+    val isDetectingBioRoi: Boolean = false,
+
+    val isScanningHeatmap: Boolean = false,
+    val heatmapProgress: Float = 0f,
+    val heatmapResult: VibrationHeatmapResult? = null,
+    val showHeatmapOverlay: Boolean = true,
+
     val isAnalyzingFft: Boolean = false,
     val fftProgress: Float = 0f,
     val fftResult: FftResult? = null,
+
+    val geminiNanoStatus: GeminiNanoStatus = GeminiNanoStatus.CHECKING,
+    val isRunningDiagnostics: Boolean = false,
+    val diagnosticInsight: DiagnosticInsight? = null,
 
     val evmParams: EvmParams = EvmParams(),
     val detectedVulkanGpu: String = "",
@@ -85,13 +105,14 @@ data class MmaUiState(
 
 /**
  * Unidirectional MVVM ViewModel orchestrating device capability profiling, dynamic Camera2 capture,
- * precision ROI FFT analysis, foreground WorkManager EVM rendering, and MediaStore exports.
+ * ML Kit Bio-ROI, Auto-Vibration Heatmap, FFT + Gemini Nano diagnostics, WorkManager EVM, and exports.
  */
 class MmaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val workManager = WorkManager.getInstance(appContext)
     val cameraController = HighSpeedCamera2Controller(appContext)
+    private val diagnosticsEngine = VibrationDiagnosticsEngine()
 
     private val _uiState = MutableStateFlow(MmaUiState())
     val uiState: StateFlow<MmaUiState> = _uiState.asStateFlow()
@@ -99,6 +120,9 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
     private var activeWorkId: UUID? = null
     private var workObserverJob: Job? = null
     private var fftJob: Job? = null
+    private var heatmapJob: Job? = null
+    private var diagJob: Job? = null
+    private var bioJob: Job? = null
     private var capabilitiesInitialized = false
 
     fun initCapabilities(displayRefreshHz: Float) {
@@ -145,6 +169,9 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
                     evmParams = initialParams
                 )
             }
+
+            val nanoStatus = diagnosticsEngine.checkGeminiNanoStatus()
+            _uiState.update { it.copy(geminiNanoStatus = nanoStatus) }
         }
     }
 
@@ -234,17 +261,157 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyLoadedClip(meta: VideoClipMeta, autoSwitchToAnalyze: Boolean) {
+        heatmapJob?.cancel()
+        fftJob?.cancel()
+        diagJob?.cancel()
+        bioJob?.cancel()
+
         _uiState.update { state ->
-            val clampedParams = state.evmParams.clampedToVideoFps(meta.detectedFps)
+            val mode = state.analysisMode
+            val adjustedParams = when (mode) {
+                AnalysisPresetMode.BIO_PULSE -> state.evmParams.copy(
+                    lowHz = 0.8f,
+                    highHz = 3.2f,
+                    alpha = 65f,
+                    chromaAttenuation = 1.0f
+                )
+                AnalysisPresetMode.BIO_BREATHING -> state.evmParams.copy(
+                    lowHz = 0.15f,
+                    highHz = 0.70f,
+                    alpha = 35f,
+                    chromaAttenuation = 0.15f
+                )
+                AnalysisPresetMode.MECHANICAL -> state.evmParams.copy(chromaAttenuation = 0.15f)
+            }.clampedToVideoFps(meta.detectedFps)
+
             state.copy(
                 activeClip = meta,
                 isInspectingClip = false,
                 fftResult = null,
-                evmParams = clampedParams,
+                heatmapResult = null,
+                diagnosticInsight = null,
+                evmParams = adjustedParams,
                 activeTab = if (autoSwitchToAnalyze) MmaWorkflowTab.ANALYZE else state.activeTab,
                 statusMessage = "Loaded ${meta.uprightWidth}×${meta.uprightHeight} @ ${meta.detectedFps.toInt()} fps (Nyquist ${meta.nyquistHz.toInt()} Hz)"
             )
         }
+
+        if (_uiState.value.analysisMode != AnalysisPresetMode.MECHANICAL) {
+            detectBioRoiAndAnalyze(_uiState.value.analysisMode)
+        }
+    }
+
+    fun selectAnalysisMode(mode: AnalysisPresetMode) {
+        val clip = _uiState.value.activeClip
+        _uiState.update { state ->
+            val fps = clip?.detectedFps ?: 30f
+            val updatedParams = when (mode) {
+                AnalysisPresetMode.BIO_PULSE -> state.evmParams.copy(
+                    lowHz = 0.8f,
+                    highHz = 3.2f,
+                    alpha = 65f,
+                    chromaAttenuation = 1.0f
+                )
+                AnalysisPresetMode.BIO_BREATHING -> state.evmParams.copy(
+                    lowHz = 0.15f,
+                    highHz = 0.70f,
+                    alpha = 35f,
+                    chromaAttenuation = 0.15f
+                )
+                AnalysisPresetMode.MECHANICAL -> state.evmParams.copy(
+                    lowHz = if (fps >= 120f) 18f else 2.5f,
+                    highHz = if (fps >= 120f) 42f else (fps * 0.4f).coerceAtMost(14f),
+                    alpha = 45f,
+                    chromaAttenuation = 0.15f
+                )
+            }.clampedToVideoFps(fps)
+
+            state.copy(
+                analysisMode = mode,
+                evmParams = updatedParams,
+                diagnosticInsight = null
+            )
+        }
+
+        if (clip != null && mode != AnalysisPresetMode.MECHANICAL) {
+            detectBioRoiAndAnalyze(mode)
+        }
+    }
+
+    private fun detectBioRoiAndAnalyze(mode: AnalysisPresetMode) {
+        val clip = _uiState.value.activeClip ?: return
+        bioJob?.cancel()
+        bioJob = viewModelScope.launch {
+            _uiState.update { it.copy(isDetectingBioRoi = true) }
+            val result = BioRoiDetector.detectBioRoi(clip.firstFrameBitmap, mode)
+            _uiState.update { state ->
+                state.copy(
+                    isDetectingBioRoi = false,
+                    roiSelection = result.roi ?: state.roiSelection,
+                    showHeatmapOverlay = false,
+                    statusMessage = result.message
+                )
+            }
+            if (result.found) {
+                runRoiFftAnalysis()
+            }
+        }
+    }
+
+    fun scanVibrationHeatmap() {
+        val clip = _uiState.value.activeClip ?: run {
+            _uiState.update { it.copy(statusMessage = "Record or import a video clip first") }
+            return
+        }
+        val mode = _uiState.value.analysisMode
+        heatmapJob?.cancel()
+        heatmapJob = viewModelScope.launch {
+            _uiState.update { it.copy(isScanningHeatmap = true, heatmapProgress = 0f) }
+            runCatching {
+                VibrationHeatmapScanner.scanClipHeatmap(
+                    context = appContext,
+                    clip = clip,
+                    minSearchHz = mode.minSearchHz,
+                    onProgress = { pct -> _uiState.update { it.copy(heatmapProgress = pct) } }
+                )
+            }.onSuccess { heatmap ->
+                if (heatmap != null) {
+                    _uiState.update { state ->
+                        state.copy(
+                            isScanningHeatmap = false,
+                            heatmapProgress = 1f,
+                            heatmapResult = heatmap,
+                            showHeatmapOverlay = true,
+                            roiSelection = heatmap.suggestedRoi,
+                            statusMessage = if (heatmap.globalFlickerHz != null) {
+                                "Hotspot locked (${"%.1f".format(heatmap.peakFrequencyHz)} Hz) • Scene ${heatmap.globalFlickerHz.toInt()} Hz flicker detected"
+                            } else {
+                                "Auto-ROI locked onto strongest vibration (${"%.1f".format(heatmap.peakFrequencyHz)} Hz)"
+                            }
+                        )
+                    }
+                    runRoiFftAnalysis()
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isScanningHeatmap = false,
+                            statusMessage = "Clip too short for spatial heatmap (need ≥ 16 frames)"
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isScanningHeatmap = false,
+                        statusMessage = "Heatmap scan failed: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleHeatmapOverlay(show: Boolean) {
+        _uiState.update { it.copy(showHeatmapOverlay = show) }
     }
 
     fun updateTrimRange(startMs: Long, endMs: Long) {
@@ -271,11 +438,13 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun runRoiFftAnalysis() {
-        val clip = _uiState.value.activeClip ?: run {
+        val stateSnap = _uiState.value
+        val clip = stateSnap.activeClip ?: run {
             _uiState.update { it.copy(statusMessage = "Record or import a video clip first") }
             return
         }
-        val roi = _uiState.value.roiSelection
+        val roi = stateSnap.roiSelection
+        val mode = stateSnap.analysisMode
 
         fftJob?.cancel()
         fftJob = viewModelScope.launch {
@@ -285,13 +454,17 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
                     context = appContext,
                     clip = clip,
                     roi = roi,
-                    onProgress = { pct ->
-                        _uiState.update { it.copy(fftProgress = pct) }
-                    }
+                    minSearchHz = mode.minSearchHz,
+                    preferGreenChannel = (mode == AnalysisPresetMode.BIO_PULSE),
+                    onProgress = { pct -> _uiState.update { it.copy(fftProgress = pct) } }
                 )
             }.onSuccess { result ->
                 if (result != null) {
-                    val (sugLow, sugHigh) = result.suggestedBand()
+                    val (sugLow, sugHigh) = when (mode) {
+                        AnalysisPresetMode.BIO_PULSE -> 0.8f to 3.2f
+                        AnalysisPresetMode.BIO_BREATHING -> 0.15f to 0.70f
+                        AnalysisPresetMode.MECHANICAL -> result.suggestedBand()
+                    }
                     _uiState.update { state ->
                         state.copy(
                             isAnalyzingFft = false,
@@ -300,10 +473,10 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
                             evmParams = state.evmParams.copy(
                                 lowHz = sugLow,
                                 highHz = sugHigh
-                            ).clampedToVideoFps(clip.detectedFps),
-                            statusMessage = "Dominant vibration: ${"%.2f".format(result.dominantFrequencyHz)} Hz (SNR +${"%.1f".format(result.snrDb)} dB)"
+                            ).clampedToVideoFps(clip.detectedFps)
                         )
                     }
+                    runDiagnosticsForCurrentResult()
                 } else {
                     _uiState.update {
                         it.copy(
@@ -323,9 +496,60 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun runDiagnosticsForCurrentResult() {
+        val snap = _uiState.value
+        val fft = snap.fftResult ?: return
+        val clip = snap.activeClip ?: return
+
+        diagJob?.cancel()
+        diagJob = viewModelScope.launch {
+            _uiState.update { it.copy(isRunningDiagnostics = true) }
+            val insight = diagnosticsEngine.analyze(
+                fft = fft,
+                params = snap.evmParams,
+                analysisMode = snap.analysisMode,
+                heatmap = snap.heatmapResult,
+                firstFrameBitmap = clip.firstFrameBitmap,
+                roi = snap.roiSelection
+            )
+            _uiState.update { cur ->
+                cur.copy(
+                    isRunningDiagnostics = false,
+                    diagnosticInsight = insight,
+                    statusMessage = insight.headline
+                )
+            }
+        }
+    }
+
+    fun downloadGeminiNanoModel() {
+        viewModelScope.launch {
+            diagnosticsEngine.downloadGeminiNano().collect { status ->
+                _uiState.update { it.copy(geminiNanoStatus = status) }
+                if (status == GeminiNanoStatus.AVAILABLE && _uiState.value.fftResult != null) {
+                    runDiagnosticsForCurrentResult()
+                }
+            }
+        }
+    }
+
+    fun excludeFlickerAndLockCleanBand() {
+        val insight = _uiState.value.diagnosticInsight ?: return
+        val cleanBand = insight.suggestedCleanBandHz ?: return
+        val fps = _uiState.value.activeClip?.detectedFps ?: 30f
+        _uiState.update { state ->
+            state.copy(
+                evmParams = state.evmParams.copy(
+                    lowHz = cleanBand.first,
+                    highHz = cleanBand.second
+                ).clampedToVideoFps(fps),
+                statusMessage = "Excluded lighting flicker • Locked ${"%.1f".format(cleanBand.first)}–${"%.1f".format(cleanBand.second)} Hz"
+            )
+        }
+    }
+
     fun lockBandAroundDominantPeak() {
-        val state = _uiState.value
-        val fft = state.fftResult ?: return
+        val fft = _uiState.value.fftResult ?: return
         lockBandAroundFrequency(fft.dominantFrequencyHz)
     }
 
@@ -377,6 +601,12 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
                 evmParams = state.evmParams.copy(resolutionMode = mode),
                 roiSelection = updatedRoi
             )
+        }
+    }
+
+    fun updateDenoiseStrength(strength: DenoiseStrength) {
+        _uiState.update { state ->
+            state.copy(evmParams = state.evmParams.copy(denoiseStrength = strength))
         }
     }
 
@@ -591,5 +821,6 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         cameraController.release()
+        diagnosticsEngine.close()
     }
 }

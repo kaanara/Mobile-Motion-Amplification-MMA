@@ -252,7 +252,7 @@ object ExportManager {
 
         canvas.drawText("Motion Amplifier — Vibration FFT Spectrum", 64f, 76f, titlePaint)
         canvas.drawText(
-            "$deviceLabel  •  $clipTitle  •  ${"%.1f".format(fft.sampleRateFps)} fps (Nyquist ${"%.1f".format(fft.nyquistHz)} Hz)  •  Band ${"%.1f".format(params.lowHz)}–${"%.1f".format(params.highHz)} Hz (α=${params.alpha.toInt()}×, L=${params.pyramidLevels})",
+            "$deviceLabel  •  $clipTitle  •  ${"%.1f".format(fft.sampleRateFps)} fps  •  Band ${"%.1f".format(params.lowHz)}–${"%.1f".format(params.highHz)} Hz (α=${params.alpha.toInt()}×, L=${params.pyramidLevels}, Denoise=${params.denoiseStrength.label})",
             64f,
             118f,
             subPaint

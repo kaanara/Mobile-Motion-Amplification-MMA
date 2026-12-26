@@ -13,6 +13,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.mma.motionamp.MmaApplication
+import com.mma.motionamp.domain.model.DenoiseStrength
 import com.mma.motionamp.domain.model.EvmParams
 import com.mma.motionamp.domain.model.ProcessingResolutionMode
 import com.mma.motionamp.domain.model.RoiMode
@@ -51,6 +52,9 @@ class EvmProcessingWorker(
         const val KEY_PYRAMID_LEVELS = "pyramid_levels"
         const val KEY_RES_MODE = "res_mode"
         const val KEY_USE_VULKAN = "use_vulkan"
+        const val KEY_DENOISE_STRENGTH = "denoise_strength"
+        const val KEY_CHROMA_ATTENUATION = "chroma_attenuation"
+        const val KEY_LAMBDA_CUTOFF = "lambda_cutoff"
 
         const val KEY_ROI_MODE = "roi_mode"
         const val KEY_ROI_LEFT = "roi_left"
@@ -93,6 +97,9 @@ class EvmProcessingWorker(
                 KEY_PYRAMID_LEVELS to params.pyramidLevels,
                 KEY_RES_MODE to params.resolutionMode.name,
                 KEY_USE_VULKAN to params.useVulkanCompute,
+                KEY_DENOISE_STRENGTH to params.denoiseStrength.name,
+                KEY_CHROMA_ATTENUATION to params.chromaAttenuation,
+                KEY_LAMBDA_CUTOFF to params.spatialLambdaCutoff,
                 KEY_ROI_MODE to roi.mode.name,
                 KEY_ROI_LEFT to roi.normLeft,
                 KEY_ROI_TOP to roi.normTop,
@@ -129,13 +136,22 @@ class EvmProcessingWorker(
             )
         }.getOrDefault(ProcessingResolutionMode.BALANCED_1080P)
 
+        val denoiseStrength = runCatching {
+            DenoiseStrength.valueOf(
+                inputData.getString(KEY_DENOISE_STRENGTH) ?: DenoiseStrength.BALANCED.name
+            )
+        }.getOrDefault(DenoiseStrength.BALANCED)
+
         val evmParams = EvmParams(
             lowHz = inputData.getFloat(KEY_LOW_HZ, 4f),
             highHz = inputData.getFloat(KEY_HIGH_HZ, 12f),
             alpha = inputData.getFloat(KEY_ALPHA, 45f),
             pyramidLevels = inputData.getInt(KEY_PYRAMID_LEVELS, 4),
             resolutionMode = resMode,
-            useVulkanCompute = inputData.getBoolean(KEY_USE_VULKAN, true)
+            useVulkanCompute = inputData.getBoolean(KEY_USE_VULKAN, true),
+            denoiseStrength = denoiseStrength,
+            chromaAttenuation = inputData.getFloat(KEY_CHROMA_ATTENUATION, 0.15f),
+            spatialLambdaCutoff = inputData.getFloat(KEY_LAMBDA_CUTOFF, 16.0f)
         ).clampedToVideoFps(clip.detectedFps)
 
         val roiMode = runCatching {

@@ -77,6 +77,42 @@ class ButterworthFilterMathTest {
         assertTrue("Expected strong out-of-band attenuation, got $gainOutBand", gainOutBand < 0.12f)
     }
 
+    @Test
+    fun `denoise strength progressively damps level 0 and 1 shot noise gains`() {
+        val off = NativeEvmBridge.computeLevelAlphas(1920, 1080, 4, 60f, denoiseStrength = 0)
+        val balanced = NativeEvmBridge.computeLevelAlphas(1920, 1080, 4, 60f, denoiseStrength = 1)
+        val strong = NativeEvmBridge.computeLevelAlphas(1920, 1080, 4, 60f, denoiseStrength = 2)
+
+        assertTrue(off[0] > balanced[0])
+        assertEquals(0.0f, strong[0], 1e-6f)
+        assertTrue(strong[1] <= 60f * 0.60f + 1e-4f)
+        assertTrue(balanced[1] <= 60f * 0.85f + 1e-4f)
+    }
+
+    @Test
+    fun `temporal coring silences sub-threshold shot noise while soft-saturating real motion`() {
+        val tau = NativeEvmBridge.computeCoringThresholdY(level = 0, denoiseStrength = 2)
+        assertTrue(tau > 0f)
+
+        // Sub-threshold noise below 0.35 * tau must output exact 0
+        val noiseOut = NativeEvmBridge.applyTemporalCoringAndSoftClip(
+            y = 0.25f * tau,
+            gain = 80f,
+            tau = tau,
+            maxDelta = 0.45f
+        )
+        assertEquals(0.0f, noiseOut, 1e-6f)
+
+        // Real motion well above tau passes cleanly and saturates below maxDelta
+        val motionOut = NativeEvmBridge.applyTemporalCoringAndSoftClip(
+            y = 4.0f * tau,
+            gain = 80f,
+            tau = tau,
+            maxDelta = 0.45f
+        )
+        assertTrue(motionOut > 0.20f && motionOut <= 0.45f)
+    }
+
     private fun measureSteadyStateSineGain(
         c: NativeEvmBridge.BiquadCoefficientsKt,
         freqHz: Float,

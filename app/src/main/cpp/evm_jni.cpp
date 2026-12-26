@@ -122,6 +122,7 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeCreateSession(
     jint pyramidLevels,
     jfloat chromaAttenuation,
     jfloat lambdaCutoff,
+    jint denoiseStrength,
     jboolean preferVulkan
 ) {
     auto session = std::make_unique<NativeEvmSession>();
@@ -143,10 +144,9 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeCreateSession(
     cfg.pyramidLevels = pyramidLevels;
     cfg.chromaAttenuation = chromaAttenuation;
     cfg.lambdaCutoff = lambdaCutoff;
+    cfg.denoiseStrength = denoiseStrength;
     cfg.preferVulkan = (preferVulkan == JNI_TRUE);
 
-    // Lazily initialize OpenCV CPU engine only if Vulkan is disabled or unavailable,
-    // saving >130 MB peak native RAM at 1080p (>500 MB at 4K) on mid-range phones.
     if (cfg.preferVulkan && session->vulkanEngine.initialize(cfg)) {
         session->usingVulkan = true;
         session->openCvInitialized = false;
@@ -161,9 +161,9 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeCreateSession(
         session->backendName = cpuBackendLabel();
     }
 
-    ALOGI("Created EVM session: %dx%d -> %dx%d, [%.1f..%.1f Hz] @ %.1f fps, alpha=%.1f, L=%d, backend=%s",
+    ALOGI("Created EVM session: %dx%d -> %dx%d, [%.1f..%.1f Hz] @ %.1f fps, alpha=%.1f, L=%d, denoise=%d, backend=%s",
           srcWidth, srcHeight, outWidth, outHeight, lowHz, highHz, fps, alpha, pyramidLevels,
-          session->backendName.c_str());
+          denoiseStrength, session->backendName.c_str());
 
     return reinterpret_cast<jlong>(session.release());
 }
@@ -250,16 +250,6 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeReleaseSession(
     delete session;
 }
 
-/**
- * Runs multi-cell ensemble FFT over [numFrames x numCells] ROI time series and returns a flat float array:
- *   [0] = dominantFrequencyHz
- *   [1] = dominantMagnitudeDb
- *   [2] = snrDb
- *   [3] = numHarmonics (H)
- *   [4 .. 4 + 3*H - 1] = triples of (freqHz, magDb, normAmp)
- *   [4 + 3*H] = numBins (B)
- *   followed by B frequenciesHz, B magnitudesNormalized, and B magnitudesDb.
- */
 JNIEXPORT jfloatArray JNICALL
 Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeAnalyzeEnsembleFft(
     JNIEnv* env,
@@ -267,7 +257,8 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeAnalyzeEnsembleFft(
     jfloatArray flatTimeSeries,
     jint numFrames,
     jint numCells,
-    jfloat sampleRateFps
+    jfloat sampleRateFps,
+    jfloat minSearchHz
 ) {
     if (flatTimeSeries == nullptr || numFrames < 16 || numCells < 1) {
         return env->NewFloatArray(0);
@@ -286,7 +277,8 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeAnalyzeEnsembleFft(
         ptr,
         numFrames,
         numCells,
-        sampleRateFps
+        sampleRateFps,
+        minSearchHz
     );
     env->ReleaseFloatArrayElements(flatTimeSeries, ptr, JNI_ABORT);
 
@@ -311,6 +303,59 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeAnalyzeEnsembleFft(
     packed.insert(packed.end(), spec.frequenciesHz.begin(), spec.frequenciesHz.end());
     packed.insert(packed.end(), spec.magnitudesNormalized.begin(), spec.magnitudesNormalized.end());
     packed.insert(packed.end(), spec.magnitudesDb.begin(), spec.magnitudesDb.end());
+
+    jfloatArray result = env->NewFloatArray(static_cast<jsize>(packed.size()));
+    if (result != nullptr) {
+        env->SetFloatArrayRegion(result, 0, static_cast<jsize>(packed.size()), packed.data());
+    }
+    return result;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeAnalyzeVibrationHeatmap(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jfloatArray flatTileCellSeries,
+    jint numFrames,
+    jint numTiles,
+    jint cellsPerTile,
+    jfloat sampleRateFps,
+    jfloat minSearchHz
+) {
+    if (flatTileCellSeries == nullptr || numFrames < 16 || numTiles < 1 || cellsPerTile < 1) {
+        return env->NewFloatArray(0);
+    }
+    const jsize len = env->GetArrayLength(flatTileCellSeries);
+    if (len < numFrames * numTiles * cellsPerTile) {
+        return env->NewFloatArray(0);
+    }
+
+    jfloat* ptr = env->GetFloatArrayElements(flatTileCellSeries, nullptr);
+    if (!ptr) {
+        return env->NewFloatArray(0);
+    }
+
+    const std::vector<mma::HeatmapTileOutput> tiles = mma::FftSpectrumAnalyzer::analyzeHeatmapGrid(
+        ptr,
+        numFrames,
+        numTiles,
+        cellsPerTile,
+        sampleRateFps,
+        minSearchHz
+    );
+    env->ReleaseFloatArrayElements(flatTileCellSeries, ptr, JNI_ABORT);
+
+    if (tiles.empty()) {
+        return env->NewFloatArray(0);
+    }
+
+    std::vector<float> packed;
+    packed.reserve(tiles.size() * 3);
+    for (const auto& t : tiles) {
+        packed.push_back(t.score);
+        packed.push_back(t.dominantHz);
+        packed.push_back(t.snrDb);
+    }
 
     jfloatArray result = env->NewFloatArray(static_cast<jsize>(packed.size()));
     if (result != nullptr) {

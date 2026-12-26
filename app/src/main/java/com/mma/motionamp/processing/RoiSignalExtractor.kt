@@ -66,6 +66,8 @@ object RoiSignalExtractor {
         context: Context,
         clip: VideoClipMeta,
         roi: RoiSelection,
+        minSearchHz: Float = 0.8f,
+        preferGreenChannel: Boolean = false,
         onProgress: (Float) -> Unit = {}
     ): FftResult? = withContext(Dispatchers.Default) {
         val gridDim = if (roi.mode == RoiMode.CROSSHAIR) 3 else 8
@@ -186,7 +188,8 @@ object RoiSignalExtractor {
                                         codedH = actualCodedH,
                                         rotationDegrees = clip.rotationDegrees,
                                         uprightRect = probeRect,
-                                        gridDim = gridDim
+                                        gridDim = gridDim,
+                                        preferGreenChannel = preferGreenChannel
                                     )
                                     frameSamples.add(cellValues)
                                 } finally {
@@ -232,7 +235,8 @@ object RoiSignalExtractor {
                 flatCellTimeSeries = flat,
                 numFrames = numFrames,
                 numCells = numCells,
-                sampleRateFps = clip.detectedFps
+                sampleRateFps = clip.detectedFps,
+                minSearchHz = minSearchHz
             )
         } finally {
             runCatching { decoder?.stop() }
@@ -247,7 +251,8 @@ object RoiSignalExtractor {
         codedH: Int,
         rotationDegrees: Int,
         uprightRect: AlignedPixelRect,
-        gridDim: Int
+        gridDim: Int,
+        preferGreenChannel: Boolean
     ): FloatArray {
         val yPlane = image.planes[0]
         val yBuf = yPlane.buffer
@@ -256,18 +261,60 @@ object RoiSignalExtractor {
         val cropTop = crop.top.coerceAtLeast(0)
         val effW = minOf(codedW, crop.width().takeIf { it > 0 } ?: codedW)
         val effH = minOf(codedH, crop.height().takeIf { it > 0 } ?: codedH)
-        return sampleLumaPlane(
-            yBuf = yBuf,
-            rowStride = yPlane.rowStride,
-            pixelStride = yPlane.pixelStride,
-            cropLeft = cropLeft,
-            cropTop = cropTop,
-            codedW = effW,
-            codedH = effH,
-            rotationDegrees = rotationDegrees,
-            uprightRect = uprightRect,
-            gridDim = gridDim
-        )
+        if (!preferGreenChannel || image.planes.size < 3) {
+            return sampleLumaPlane(
+                yBuf = yBuf,
+                rowStride = yPlane.rowStride,
+                pixelStride = yPlane.pixelStride,
+                cropLeft = cropLeft,
+                cropTop = cropTop,
+                codedW = effW,
+                codedH = effH,
+                rotationDegrees = rotationDegrees,
+                uprightRect = uprightRect,
+                gridDim = gridDim
+            )
+        }
+        // BT.601 Green-channel approximation for stronger rPPG skin-blood pulse SNR:
+        // G ≈ Y - 0.344 * (U - 128) - 0.714 * (V - 128)
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val yLimit = yBuf.limit()
+        val uLimit = uBuf.limit()
+        val vLimit = vBuf.limit()
+        val out = FloatArray(gridDim * gridDim)
+        val cellW = max(1f, uprightRect.width.toFloat() / gridDim)
+        val cellH = max(1f, uprightRect.height.toFloat() / gridDim)
+        val subSamples = 3
+
+        for (gy in 0 until gridDim) {
+            for (gx in 0 until gridDim) {
+                var sum = 0f
+                var count = 0
+                for (sy in 0 until subSamples) {
+                    val uy = (uprightRect.top + (gy + (sy + 0.5f) / subSamples) * cellH).toInt()
+                    for (sx in 0 until subSamples) {
+                        val ux = (uprightRect.left + (gx + (sx + 0.5f) / subSamples) * cellW).toInt()
+                        val (cx, cy) = uprightToCoded(ux, uy, effW, effH, rotationDegrees)
+                        val yOff = (cropTop + cy) * yPlane.rowStride + (cropLeft + cx) * yPlane.pixelStride
+                        val uOff = ((cropTop + cy) / 2) * uPlane.rowStride + ((cropLeft + cx) / 2) * uPlane.pixelStride
+                        val vOff = ((cropTop + cy) / 2) * vPlane.rowStride + ((cropLeft + cx) / 2) * vPlane.pixelStride
+                        if (yOff in 0 until yLimit) {
+                            val yVal = (yBuf.get(yOff).toInt() and 0xFF).toFloat()
+                            val uVal = if (uOff in 0 until uLimit) (uBuf.get(uOff).toInt() and 0xFF) - 128f else 0f
+                            val vVal = if (vOff in 0 until vLimit) (vBuf.get(vOff).toInt() and 0xFF) - 128f else 0f
+                            val gVal = (yVal - 0.344f * uVal - 0.714f * vVal).coerceIn(0f, 255f)
+                            sum += gVal
+                            count++
+                        }
+                    }
+                }
+                out[gy * gridDim + gx] = if (count > 0) sum / count else 0f
+            }
+        }
+        return out
     }
 
     private fun sampleLumaGridFromBuffer(

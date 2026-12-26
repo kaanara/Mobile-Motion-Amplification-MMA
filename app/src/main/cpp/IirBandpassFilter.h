@@ -15,10 +15,6 @@ public:
      * Designs an unconditionally stable 2nd-order digital Butterworth bandpass biquad
      * via bilinear transform with exact frequency pre-warping:
      *   H(z) = (b0 - b0 * z^-2) / (1 + a1 * z^-1 + a2 * z^-2)
-     * Guarantees:
-     *   - Exact 0 gain at DC (z = 1) and Nyquist (z = -1)
-     *   - Exact 1.0 (0 dB) unity peak gain at geometric center frequency
-     *   - Exact -3.01 dB (1/sqrt(2)) gain at lowHz and highHz
      */
     static BiquadCoefficients designButterworth2ndOrder(
         float lowHz,
@@ -48,36 +44,88 @@ public:
     }
 
     /**
-     * Computes per-level spatial wavelength amplification factor alpha_l following
-     * Wu et al. (MIT CSAIL, SIGGRAPH 2012, Eq. 9-11) so fine-grain sensor noise at level 0
-     * is attenuated while structural motion across pyramid bands 1..L-1 is cleanly magnified.
+     * Computes per-level spatial wavelength amplification factor alpha_l with adaptive
+     * fine-level shot-noise damping based on denoiseStrength (0=Off, 1=Balanced, 2=Strong).
      */
     static std::vector<float> computeLevelAlphas(
         int width,
         int height,
         int numLevels,
         float targetAlpha,
-        float lambdaCutoff = 16.0f
+        float lambdaCutoff = 16.0f,
+        int denoiseStrength = 1
     ) {
         const int levels = std::clamp(numLevels, 2, 6);
         std::vector<float> alphas(levels, targetAlpha);
 
-        const float delta = lambdaCutoff / (8.0f * (1.0f + targetAlpha));
+        const float effLambdaCutoff = (denoiseStrength >= 2)
+            ? std::max(lambdaCutoff, 28.0f)
+            : (denoiseStrength == 1 ? std::max(lambdaCutoff, 22.0f) : lambdaCutoff);
+
+        const float delta = effLambdaCutoff / (8.0f * (1.0f + targetAlpha));
         const float exaggeration = 2.0f;
         float lambda = std::sqrt(static_cast<float>(width * width + height * height)) / 3.0f;
 
-        // Traverse from coarsest Laplacian band (levels - 1) down to finest band (0)
         for (int l = levels - 1; l >= 0; --l) {
             const float currAlpha = ((lambda / 8.0f) / delta - 1.0f) * exaggeration;
             if (l == 0) {
-                // Attenuate finest spatial band to suppress high-ISO sensor shot noise at 240 fps
-                alphas[l] = std::min(targetAlpha * 0.25f, std::max(0.0f, currAlpha));
+                const float fineCap = (denoiseStrength >= 2)
+                    ? 0.0f
+                    : (denoiseStrength == 1 ? targetAlpha * 0.08f : targetAlpha * 0.25f);
+                alphas[l] = std::min(fineCap, std::max(0.0f, currAlpha));
+            } else if (l == 1 && denoiseStrength > 0) {
+                const float midCap = (denoiseStrength >= 2) ? targetAlpha * 0.60f : targetAlpha * 0.85f;
+                alphas[l] = std::min(midCap, std::clamp(currAlpha, 0.0f, targetAlpha));
             } else {
                 alphas[l] = std::clamp(currAlpha, 0.0f, targetAlpha);
             }
             lambda *= 0.5f;
         }
         return alphas;
+    }
+
+    static float computeCoringThresholdY(int level, int denoiseStrength) {
+        if (denoiseStrength <= 0) return 0.0f;
+        const float base = (denoiseStrength >= 2) ? 0.0060f : 0.0028f;
+        return base * std::pow(0.60f, static_cast<float>(level));
+    }
+
+    static float computeMaxDelta(int denoiseStrength) {
+        if (denoiseStrength <= 0) return 0.65f;
+        return (denoiseStrength >= 2) ? 0.45f : 0.55f;
+    }
+
+    static float effectiveChromaAttenuation(float requestedAttenuation, int denoiseStrength) {
+        // Preserve full chroma gain when explicitly requested (e.g. Bio Pulse rPPG mode)
+        if (requestedAttenuation >= 0.5f || denoiseStrength <= 0) {
+            return requestedAttenuation;
+        }
+        return (denoiseStrength >= 2)
+            ? std::min(requestedAttenuation, 0.08f)
+            : std::min(requestedAttenuation, 0.12f);
+    }
+
+    /**
+     * Smooth temporal noise coring (soft-thresholding) + tanh soft-saturation to
+     * suppress camera shot noise amplification and edge ringing halos.
+     */
+    static float applyTemporalCoringAndSoftClip(
+        float y,
+        float gain,
+        float tau,
+        float maxDelta
+    ) {
+        if (tau <= 0.0f) {
+            return std::clamp(gain * y, -maxDelta, maxDelta);
+        }
+        const float mag = std::abs(y);
+        const float edge0 = 0.35f * tau;
+        const float edge1 = 1.85f * tau;
+        const float t = std::clamp((mag - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+        const float att = t * t * (3.0f - 2.0f * t);
+        const float excess = std::max(0.0f, mag - edge0);
+        const float yClean = std::copysign(excess * att, y);
+        return maxDelta * std::tanh((gain * yClean) / maxDelta);
     }
 };
 

@@ -2,4 +2,5 @@
     <string name="app_name">Motion Amplifier</string>
     <string name="notif_channel_name">Motion Amplification Processing</string>
     <string name="notif_channel_desc">Live progress for offline Eulerian Video Magnification</string>
+    <string name="privacy_policy_url">https://kaanara.github.io/motion-amplifier-privacy/</string>
 </resources>

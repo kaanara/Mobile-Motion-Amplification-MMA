@@ -3,6 +3,7 @@ package com.mma.motionamp.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,9 +36,12 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -61,14 +65,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.mma.motionamp.R
 import com.mma.motionamp.domain.model.DeviceCameraLens
 import com.mma.motionamp.domain.model.DeviceCapabilityProfile
 import com.mma.motionamp.domain.model.SuitabilityTier
@@ -94,7 +101,9 @@ fun MmaAppRoot(
     val state by vm.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+    val privacyPolicyUrl = stringResource(R.string.privacy_policy_url)
     var showCapabilitiesDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -165,7 +174,15 @@ fun MmaAppRoot(
                             SuitabilityTierPill(
                                 tier = capability.tier,
                                 onClick = { showCapabilitiesDialog = true },
-                                modifier = Modifier.padding(end = 10.dp)
+                                modifier = Modifier.padding(end = 2.dp)
+                            )
+                        }
+                        IconButton(onClick = { showPrivacyDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "Privacy Policy & Disclosures",
+                                tint = MutedText,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     },
@@ -259,10 +276,19 @@ fun MmaAppRoot(
                 MmaWorkflowTab.ANALYZE -> {
                     EvmParamsAndAnalyzeScreen(
                         clip = state.activeClip,
+                        analysisMode = state.analysisMode,
                         roiSelection = state.roiSelection,
+                        isDetectingBioRoi = state.isDetectingBioRoi,
+                        heatmapResult = state.heatmapResult,
+                        showHeatmapOverlay = state.showHeatmapOverlay,
+                        isScanningHeatmap = state.isScanningHeatmap,
+                        heatmapProgress = state.heatmapProgress,
                         fftResult = state.fftResult,
                         isAnalyzingFft = state.isAnalyzingFft,
                         fftProgress = state.fftProgress,
+                        diagnosticInsight = state.diagnosticInsight,
+                        isRunningDiagnostics = state.isRunningDiagnostics,
+                        geminiNanoStatus = state.geminiNanoStatus,
                         evmParams = state.evmParams,
                         deviceCapability = capability,
                         detectedVulkanGpu = state.detectedVulkanGpu,
@@ -274,16 +300,22 @@ fun MmaAppRoot(
                         renderBackend = state.renderActiveBackend,
                         onPickGalleryVideo = vm::onGalleryVideoPicked,
                         onSwitchToCapture = { vm.selectTab(MmaWorkflowTab.CAPTURE) },
+                        onSelectAnalysisMode = vm::selectAnalysisMode,
                         onUpdateTrim = vm::updateTrimRange,
                         onUpdateRoiMode = vm::updateRoiMode,
                         onUpdateRoi = vm::updateRoiSelection,
+                        onScanHeatmap = vm::scanVibrationHeatmap,
+                        onToggleHeatmap = vm::toggleHeatmapOverlay,
                         onRunFft = vm::runRoiFftAnalysis,
                         onLockBandToPeak = vm::lockBandAroundDominantPeak,
                         onLockBandToFrequency = vm::lockBandAroundFrequency,
+                        onExcludeFlicker = vm::excludeFlickerAndLockCleanBand,
+                        onDownloadGeminiNano = vm::downloadGeminiNanoModel,
                         onUpdateBand = vm::updateFrequencyBand,
                         onUpdateAlpha = vm::updateAlpha,
                         onUpdateLevels = vm::updatePyramidLevels,
                         onUpdateResolutionMode = vm::updateResolutionMode,
+                        onUpdateDenoiseStrength = vm::updateDenoiseStrength,
                         onUpdateUseVulkan = vm::updateUseVulkan,
                         onStartRender = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -327,7 +359,25 @@ fun MmaAppRoot(
         DeviceCapabilitiesDialog(
             profile = capability,
             lenses = state.availableLenses,
+            onOpenPrivacyPolicy = {
+                showCapabilitiesDialog = false
+                showPrivacyDialog = true
+            },
             onDismiss = { showCapabilitiesDialog = false }
+        )
+    }
+
+    if (showPrivacyDialog) {
+        PrivacyPolicyDialog(
+            privacyUrl = privacyPolicyUrl,
+            onOpenExternalUrl = {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(privacyPolicyUrl))
+                runCatching { context.startActivity(intent) }
+                    .onFailure {
+                        vm.postStatusMessage("No browser found. Policy URL: $privacyPolicyUrl")
+                    }
+            },
+            onDismiss = { showPrivacyDialog = false }
         )
     }
 }
@@ -377,6 +427,7 @@ private fun SuitabilityTierPill(
 private fun DeviceCapabilitiesDialog(
     profile: DeviceCapabilityProfile,
     lenses: List<DeviceCameraLens>,
+    onOpenPrivacyPolicy: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val tierColor = when (profile.tier) {
@@ -515,6 +566,135 @@ private fun DeviceCapabilitiesDialog(
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("Done", color = CyanPrimary, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onOpenPrivacyPolicy) {
+                Text("Privacy Policy", color = MutedText)
+            }
+        }
+    )
+}
+
+@Composable
+private fun PrivacyPolicyDialog(
+    privacyUrl: String,
+    onOpenExternalUrl: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Surface1,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Info, contentDescription = null, tint = CyanPrimary)
+                Column {
+                    Text(
+                        text = "Privacy Policy & Data Use",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 18.sp
+                    )
+                    Text(
+                        text = "Motion Amplifier • com.mma.motionamp",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MutedText
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = Surface2,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, SubtleBorder)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Local Video & Signal Processing",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = CyanPrimary
+                        )
+                        Text(
+                            text = "Camera captures and Gallery video clips are decoded, FFT-analyzed, and amplified locally on your device via C++20/OpenCV and Vulkan compute. The developer does not operate accounts or upload your videos to developer servers.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            text = "On-Device AI & Platform Libraries",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = CyanPrimary
+                        )
+                        Text(
+                            text = "ML Kit Face Detection locates forehead/chest ROIs locally with no facial recognition. ML Kit's Play Services / TransportRuntime component may report minimal anonymized technical SDK diagnostics to Google. Optional Gemini Nano notes run locally via Android AICore when supported.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            text = "Educational Notice & Contact",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = CyanPrimary
+                        )
+                        Text(
+                            text = "Pulse/breathing readouts are educational motion visualizations only (non-medical). Privacy contact: kaan.ara@diconium.com",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenExternalUrl),
+                    color = CyanContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CyanPrimary.copy(alpha = 0.45f))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "Public Privacy Policy Webpage",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = CyanPrimary
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = privacyUrl,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color.White,
+                            textDecoration = TextDecoration.Underline
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onOpenExternalUrl,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanPrimary,
+                    contentColor = Color(0xFF031018)
+                )
+            ) {
+                Text("Open Webpage", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = MutedText)
             }
         }
     )

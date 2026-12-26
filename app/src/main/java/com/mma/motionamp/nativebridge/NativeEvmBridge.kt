@@ -2,11 +2,20 @@ package com.mma.motionamp.nativebridge
 
 import com.mma.motionamp.domain.model.FftResult
 import com.mma.motionamp.domain.model.HarmonicPeak
+import com.mma.motionamp.domain.model.RoiMode
+import com.mma.motionamp.domain.model.RoiSelection
+import com.mma.motionamp.domain.model.VibrationHeatmapResult
 import java.io.Closeable
 import java.nio.ByteBuffer
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sqrt
 import kotlin.math.tan
+import kotlin.math.tanh
+import kotlin.math.withSign
 
 /**
  * Type-safe Kotlin bridge to `libmma_evm.so` (OpenCV 4.10 NDK + portable Vulkan 1.0+ Compute).
@@ -27,10 +36,6 @@ object NativeEvmBridge {
         val a2: Float
     )
 
-    /**
-     * Exact Kotlin mirror of `mma::IirBandpassFilter::designButterworth2ndOrder` for UI frequency
-     * response visualization and deterministic JVM unit testing.
-     */
     fun designButterworth2ndOrder(
         lowHz: Float,
         highHz: Float,
@@ -57,6 +62,76 @@ object NativeEvmBridge {
         )
     }
 
+    /**
+     * Exact Kotlin mirror of `mma::IirBandpassFilter::computeLevelAlphas` for JVM unit testing.
+     */
+    fun computeLevelAlphas(
+        width: Int,
+        height: Int,
+        numLevels: Int,
+        targetAlpha: Float,
+        lambdaCutoff: Float = 16f,
+        denoiseStrength: Int = 1
+    ): FloatArray {
+        val levels = numLevels.coerceIn(2, 6)
+        val alphas = FloatArray(levels) { targetAlpha }
+        val effLambda = when {
+            denoiseStrength >= 2 -> max(lambdaCutoff, 28f)
+            denoiseStrength == 1 -> max(lambdaCutoff, 22f)
+            else -> lambdaCutoff
+        }
+        val delta = effLambda / (8.0f * (1.0f + targetAlpha))
+        val exaggeration = 2.0f
+        var lambda = sqrt((width * width + height * height).toFloat()) / 3.0f
+
+        for (l in levels - 1 downTo 0) {
+            val currAlpha = ((lambda / 8.0f) / delta - 1.0f) * exaggeration
+            alphas[l] = when {
+                l == 0 -> {
+                    val fineCap = when {
+                        denoiseStrength >= 2 -> 0.0f
+                        denoiseStrength == 1 -> targetAlpha * 0.08f
+                        else -> targetAlpha * 0.25f
+                    }
+                    min(fineCap, max(0.0f, currAlpha))
+                }
+                l == 1 && denoiseStrength > 0 -> {
+                    val midCap = if (denoiseStrength >= 2) targetAlpha * 0.60f else targetAlpha * 0.85f
+                    min(midCap, currAlpha.coerceIn(0.0f, targetAlpha))
+                }
+                else -> currAlpha.coerceIn(0.0f, targetAlpha)
+            }
+            lambda *= 0.5f
+        }
+        return alphas
+    }
+
+    fun computeCoringThresholdY(level: Int, denoiseStrength: Int): Float {
+        if (denoiseStrength <= 0) return 0f
+        val base = if (denoiseStrength >= 2) 0.0060f else 0.0028f
+        return base * 0.60f.pow(level)
+    }
+
+    /**
+     * Exact Kotlin mirror of `mma::IirBandpassFilter::applyTemporalCoringAndSoftClip`.
+     */
+    fun applyTemporalCoringAndSoftClip(
+        y: Float,
+        gain: Float,
+        tau: Float,
+        maxDelta: Float
+    ): Float {
+        if (tau <= 0f) return (gain * y).coerceIn(-maxDelta, maxDelta)
+        val mag = abs(y)
+        val edge0 = 0.35f * tau
+        val edge1 = 1.85f * tau
+        val t = ((mag - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        val att = t * t * (3f - 2f * t)
+        val excess = max(0f, mag - edge0)
+        val yClean = (excess * att).withSign(y)
+        return maxDelta * tanh((gain * yClean) / maxDelta)
+    }
+
     fun probeVulkanGpuName(): String {
         return runCatching { nativeProbeVulkanGpuName() }.getOrDefault("")
     }
@@ -65,9 +140,12 @@ object NativeEvmBridge {
         flatCellTimeSeries: FloatArray,
         numFrames: Int,
         numCells: Int,
-        sampleRateFps: Float
+        sampleRateFps: Float,
+        minSearchHz: Float = 0.8f
     ): FftResult? {
-        val packed = nativeAnalyzeEnsembleFft(flatCellTimeSeries, numFrames, numCells, sampleRateFps)
+        val packed = nativeAnalyzeEnsembleFft(
+            flatCellTimeSeries, numFrames, numCells, sampleRateFps, minSearchHz
+        )
         if (packed.size < 8) return null
 
         var cursor = 0
@@ -115,6 +193,106 @@ object NativeEvmBridge {
         )
     }
 
+    fun analyzeHeatmapGrid(
+        flatTileCellSeries: FloatArray,
+        numFrames: Int,
+        cols: Int,
+        rows: Int,
+        cellsPerTile: Int,
+        sampleRateFps: Float,
+        minSearchHz: Float = 0.8f
+    ): VibrationHeatmapResult? {
+        val numTiles = cols * rows
+        if (numTiles <= 0 || numFrames < 16) return null
+        val packed = nativeAnalyzeVibrationHeatmap(
+            flatTileCellSeries, numFrames, numTiles, cellsPerTile, sampleRateFps, minSearchHz
+        )
+        if (packed.size < numTiles * 3) return null
+
+        val rawScores = FloatArray(numTiles)
+        val domHz = FloatArray(numTiles)
+        val snrs = FloatArray(numTiles)
+        var maxScore = 1e-6f
+        var peakIdx = 0
+
+        for (i in 0 until numTiles) {
+            val s = packed[i * 3]
+            val hz = packed[i * 3 + 1]
+            val snr = packed[i * 3 + 2]
+            rawScores[i] = s
+            domHz[i] = hz
+            snrs[i] = snr
+            if (s > maxScore) {
+                maxScore = s
+                peakIdx = i
+            }
+        }
+
+        val normalized = FloatArray(numTiles) { i ->
+            (rawScores[i] / maxScore).coerceIn(0f, 1f)
+        }
+
+        val peakX = peakIdx % cols
+        val peakY = peakIdx / cols
+
+        // Expand peak cluster slightly to cover adjacent strong tiles for clean ROI framing
+        var minTx = peakX
+        var maxTx = peakX
+        var minTy = peakY
+        var maxTy = peakY
+        for (y in max(0, peakY - 1)..min(rows - 1, peakY + 1)) {
+            for (x in max(0, peakX - 1)..min(cols - 1, peakX + 1)) {
+                if (normalized[y * cols + x] >= 0.45f) {
+                    minTx = min(minTx, x)
+                    maxTx = max(maxTx, x)
+                    minTy = min(minTy, y)
+                    maxTy = max(maxTy, y)
+                }
+            }
+        }
+
+        // Pad slightly so ROI covers at least 20% of frame width/height for healthy FFT & encoder dims
+        val rawLeft = (minTx.toFloat() / cols - 0.04f).coerceIn(0f, 0.80f)
+        val rawTop = (minTy.toFloat() / rows - 0.04f).coerceIn(0f, 0.80f)
+        val rawRight = ((maxTx + 1).toFloat() / cols + 0.04f).coerceIn(rawLeft + 0.18f, 1f)
+        val rawBottom = ((maxTy + 1).toFloat() / rows + 0.04f).coerceIn(rawTop + 0.18f, 1f)
+
+        val suggestedRoi = RoiSelection(
+            mode = RoiMode.BOX,
+            normLeft = rawLeft,
+            normTop = rawTop,
+            normRight = rawRight,
+            normBottom = rawBottom
+        ).normalized()
+
+        // Detect scene-wide lighting flicker when >45% of all tiles share a mains harmonic
+        val mainsCandidates = listOf(50f, 60f, 100f, 120f)
+        var globalFlicker: Float? = null
+        for (mains in mainsCandidates) {
+            val matchingTiles = (0 until numTiles).count { idx ->
+                snrs[idx] >= 4f && abs(domHz[idx] - mains) <= 2.2f
+            }
+            if (matchingTiles >= (numTiles * 0.45f)) {
+                globalFlicker = mains
+                break
+            }
+        }
+
+        return VibrationHeatmapResult(
+            cols = cols,
+            rows = rows,
+            normalizedScores = normalized,
+            dominantHzPerTile = domHz,
+            snrDbPerTile = snrs,
+            peakTileX = peakX,
+            peakTileY = peakY,
+            peakFrequencyHz = domHz[peakIdx],
+            peakSnrDb = snrs[peakIdx],
+            suggestedRoi = suggestedRoi,
+            globalFlickerHz = globalFlicker
+        )
+    }
+
     class Session(
         srcWidth: Int,
         srcHeight: Int,
@@ -133,6 +311,7 @@ object NativeEvmBridge {
         pyramidLevels: Int,
         chromaAttenuation: Float,
         lambdaCutoff: Float,
+        denoiseStrength: Int,
         preferVulkan: Boolean
     ) : Closeable {
 
@@ -154,6 +333,7 @@ object NativeEvmBridge {
             pyramidLevels = pyramidLevels,
             chromaAttenuation = chromaAttenuation,
             lambdaCutoff = lambdaCutoff,
+            denoiseStrength = denoiseStrength,
             preferVulkan = preferVulkan
         )
 
@@ -204,6 +384,7 @@ object NativeEvmBridge {
         pyramidLevels: Int,
         chromaAttenuation: Float,
         lambdaCutoff: Float,
+        denoiseStrength: Int,
         preferVulkan: Boolean
     ): Long
 
@@ -228,6 +409,17 @@ object NativeEvmBridge {
         flatTimeSeries: FloatArray,
         numFrames: Int,
         numCells: Int,
-        sampleRateFps: Float
+        sampleRateFps: Float,
+        minSearchHz: Float
+    ): FloatArray
+
+    @JvmStatic
+    private external fun nativeAnalyzeVibrationHeatmap(
+        flatTileCellSeries: FloatArray,
+        numFrames: Int,
+        numTiles: Int,
+        cellsPerTile: Int,
+        sampleRateFps: Float,
+        minSearchHz: Float
     ): FloatArray
 }

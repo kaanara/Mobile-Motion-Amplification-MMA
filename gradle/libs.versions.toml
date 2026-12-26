@@ -8,6 +8,8 @@ composeBom = "2024.12.01"
 workRuntimeKtx = "2.10.0"
 media3 = "1.5.1"
 coroutines = "1.9.0"
+mlkitFaceDetection = "16.1.7"
+mlkitGenaiPrompt = "1.0.0"
 junit = "4.13.2"
 
 [libraries]
@@ -28,6 +30,8 @@ androidx-media3-exoplayer = { group = "androidx.media3", name = "media3-exoplaye
 androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
+mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFaceDetection" }
+mlkit-genai-prompt = { group = "com.google.mlkit", name = "genai-prompt", version.ref = "mlkitGenaiPrompt" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

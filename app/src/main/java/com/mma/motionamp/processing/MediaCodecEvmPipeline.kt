@@ -177,6 +177,7 @@ object MediaCodecEvmPipeline {
                 pyramidLevels = clampedParams.pyramidLevels,
                 chromaAttenuation = clampedParams.chromaAttenuation,
                 lambdaCutoff = clampedParams.spatialLambdaCutoff,
+                denoiseStrength = clampedParams.denoiseStrength.level,
                 preferVulkan = clampedParams.useVulkanCompute
             ).use { nativeSession ->
                 check(nativeSession.isValid) { "Failed initializing native C++ EVM engine" }
