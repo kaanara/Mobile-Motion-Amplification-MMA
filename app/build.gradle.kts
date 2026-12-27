@@ -47,15 +47,15 @@ val openCvJniDir = File(openCvSdkRoot, "sdk/native/jni")
 
 android {
     namespace = "com.mma.motionamp"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.mma.motionamp"
         minSdk = 29
-        targetSdk = 35
-        versionCode = 2
-        versionName = "1.2.0-beta.1"
+        targetSdk = 36
+        versionCode = 3
+        versionName = "1.2.0-beta.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
