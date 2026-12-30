@@ -106,10 +106,19 @@ public:
     }
 
     /**
-     * Smooth temporal noise coring (soft-thresholding) + tanh soft-saturation to
+     * Branchless Padé rational tanh approximation on [-3, 3] for ARM NEON SIMD vectorization.
+     */
+    static inline float fastTanh(float x) {
+        const float c = std::clamp(x, -3.0f, 3.0f);
+        const float c2 = c * c;
+        return c * (27.0f + c2) / (27.0f + 9.0f * c2);
+    }
+
+    /**
+     * Smooth temporal noise coring (soft-thresholding) + soft saturation to
      * suppress camera shot noise amplification and edge ringing halos.
      */
-    static float applyTemporalCoringAndSoftClip(
+    static inline float applyTemporalCoringAndSoftClip(
         float y,
         float gain,
         float tau,
@@ -125,7 +134,7 @@ public:
         const float att = t * t * (3.0f - 2.0f * t);
         const float excess = std::max(0.0f, mag - edge0);
         const float yClean = std::copysign(excess * att, y);
-        return maxDelta * std::tanh((gain * yClean) / maxDelta);
+        return maxDelta * fastTanh((gain * yClean) / maxDelta);
     }
 };
 

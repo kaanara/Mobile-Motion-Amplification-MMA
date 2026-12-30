@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.SystemClock
 import com.mma.motionamp.domain.model.AlignedPixelRect
 import com.mma.motionamp.domain.model.FftResult
 import com.mma.motionamp.domain.model.RoiMode
@@ -21,12 +22,108 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 
 /**
- * Streams luma frames sequentially via Android MediaCodec over the trimmed clip window
- * (without buffering full video frames in RAM), samples a spatial sub-cell grid inside
- * the selected ROI or Crosshair probe (respecting decoder cropRect & stride), and runs
- * native C++ ensemble FFT spectrum analysis.
+ * Streams luma/green frames sequentially via Android MediaCodec over the trimmed clip window,
+ * caches precomputed ROI sub-cell byte offsets across frames, accumulates into a flat primitive
+ * FloatArray without per-frame heap allocations, and runs native C++ ensemble FFT analysis.
  */
 object RoiSignalExtractor {
+
+    private const val SUB_SAMPLES = 3
+    private const val SUB_CELL_SAMPLES = SUB_SAMPLES * SUB_SAMPLES
+
+    private class OffsetCache {
+        var cropLeft = -1
+        var cropTop = -1
+        var effW = -1
+        var effH = -1
+        var yRowStride = -1
+        var yPixelStride = -1
+        var uRowStride = -1
+        var uPixelStride = -1
+        var vRowStride = -1
+        var vPixelStride = -1
+        var yOffsets = IntArray(0)
+        var uOffsets = IntArray(0)
+        var vOffsets = IntArray(0)
+
+        fun ensureLumaOffsets(
+            cLeft: Int, cTop: Int, w: Int, h: Int,
+            yRS: Int, yPS: Int,
+            rotationDegrees: Int, uprightRect: AlignedPixelRect, gridDim: Int
+        ): IntArray {
+            if (cropLeft == cLeft && cropTop == cTop && effW == w && effH == h &&
+                yRowStride == yRS && yPixelStride == yPS && yOffsets.isNotEmpty()
+            ) {
+                return yOffsets
+            }
+            rebuild(cLeft, cTop, w, h, yRS, yPS, 0, 0, 0, 0, rotationDegrees, uprightRect, gridDim, false)
+            return yOffsets
+        }
+
+        fun ensureYuvOffsets(
+            cLeft: Int, cTop: Int, w: Int, h: Int,
+            yRS: Int, yPS: Int, uRS: Int, uPS: Int, vRS: Int, vPS: Int,
+            rotationDegrees: Int, uprightRect: AlignedPixelRect, gridDim: Int
+        ) {
+            if (cropLeft == cLeft && cropTop == cTop && effW == w && effH == h &&
+                yRowStride == yRS && yPixelStride == yPS &&
+                uRowStride == uRS && uPixelStride == uPS &&
+                vRowStride == vRS && vPixelStride == vPS &&
+                uOffsets.isNotEmpty()
+            ) {
+                return
+            }
+            rebuild(cLeft, cTop, w, h, yRS, yPS, uRS, uPS, vRS, vPS, rotationDegrees, uprightRect, gridDim, true)
+        }
+
+        private fun rebuild(
+            cLeft: Int, cTop: Int, w: Int, h: Int,
+            yRS: Int, yPS: Int, uRS: Int, uPS: Int, vRS: Int, vPS: Int,
+            rotationDegrees: Int, uprightRect: AlignedPixelRect, gridDim: Int,
+            includeChroma: Boolean
+        ) {
+            cropLeft = cLeft
+            cropTop = cTop
+            effW = w
+            effH = h
+            yRowStride = yRS
+            yPixelStride = yPS
+            uRowStride = uRS
+            uPixelStride = uPS
+            vRowStride = vRS
+            vPixelStride = vPS
+
+            val totalSamples = gridDim * gridDim * SUB_CELL_SAMPLES
+            yOffsets = IntArray(totalSamples)
+            if (includeChroma) {
+                uOffsets = IntArray(totalSamples)
+                vOffsets = IntArray(totalSamples)
+            }
+
+            val cellW = max(1f, uprightRect.width.toFloat() / gridDim)
+            val cellH = max(1f, uprightRect.height.toFloat() / gridDim)
+            var idx = 0
+            for (gy in 0 until gridDim) {
+                for (gx in 0 until gridDim) {
+                    for (sy in 0 until SUB_SAMPLES) {
+                        val uy = (uprightRect.top + (gy + (sy + 0.5f) / SUB_SAMPLES) * cellH).toInt()
+                        for (sx in 0 until SUB_SAMPLES) {
+                            val ux = (uprightRect.left + (gx + (sx + 0.5f) / SUB_SAMPLES) * cellW).toInt()
+                            val (cx, cy) = uprightToCoded(ux, uy, w, h, rotationDegrees)
+                            yOffsets[idx] = (cTop + cy) * yRS + (cLeft + cx) * yPS
+                            if (includeChroma) {
+                                val ucy = (cTop + cy) shr 1
+                                val ucx = (cLeft + cx) shr 1
+                                uOffsets[idx] = ucy * uRS + ucx * uPS
+                                vOffsets[idx] = ucy * vRS + ucx * vPS
+                            }
+                            idx++
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /**
      * Maps an upright pixel `(ux, uy)` back to unrotated coded sensor pixel `(cx, cy)`.
@@ -119,34 +216,37 @@ object RoiSignalExtractor {
             var actualCodedH = clip.codedHeight
             var actualStride = clip.codedWidth
 
-            val frameSamples = ArrayList<FloatArray>(clip.estimatedTrimmedFrames + 32)
+            var capacityFrames = max(64, clip.estimatedTrimmedFrames + 32)
+            var flatSamples = FloatArray(capacityFrames * numCells)
+            var frameCount = 0
+
+            val offsetCache = OffsetCache()
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val timeoutUs = 10_000L
+            var lastProgressMs = 0L
 
             while (!outputDone) {
                 coroutineContext.ensureActive()
 
-                if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(timeoutUs)
-                    if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        val sampleTimeUs = extractor.sampleTime
-                        if (sampleSize < 0 || sampleTimeUs > endUs) {
-                            decoder.queueInputBuffer(
-                                inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                            )
-                            inputDone = true
-                        } else {
-                            decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, 0)
-                            extractor.advance()
-                        }
+                while (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(0L)
+                    if (inIdx < 0) break
+                    val inBuf = decoder.getInputBuffer(inIdx)!!
+                    val sampleSize = extractor.readSampleData(inBuf, 0)
+                    val sampleTimeUs = extractor.sampleTime
+                    if (sampleSize < 0 || sampleTimeUs > endUs) {
+                        decoder.queueInputBuffer(
+                            inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        inputDone = true
+                    } else {
+                        decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, 0)
+                        extractor.advance()
                     }
                 }
 
-                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 2_000L)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFmt = decoder.outputFormat
@@ -179,39 +279,59 @@ object RoiSignalExtractor {
                             bufferInfo.presentationTimeUs <= endUs
 
                         if (inWindow) {
+                            if (frameCount >= capacityFrames) {
+                                capacityFrames *= 2
+                                flatSamples = flatSamples.copyOf(capacityFrames * numCells)
+                            }
+                            val dstBase = frameCount * numCells
+                            var wroteFrame = false
+
                             val image = decoder.getOutputImage(outIdx)
                             if (image != null) {
                                 try {
-                                    val cellValues = sampleLumaGrid(
+                                    wroteFrame = sampleGridInto(
                                         image = image,
                                         codedW = actualCodedW,
                                         codedH = actualCodedH,
                                         rotationDegrees = clip.rotationDegrees,
                                         uprightRect = probeRect,
                                         gridDim = gridDim,
-                                        preferGreenChannel = preferGreenChannel
+                                        preferGreenChannel = preferGreenChannel,
+                                        cache = offsetCache,
+                                        dstFlat = flatSamples,
+                                        dstOffset = dstBase
                                     )
-                                    frameSamples.add(cellValues)
                                 } finally {
                                     image.close()
                                 }
                             } else {
                                 decoder.getOutputBuffer(outIdx)?.let { rawBuf ->
-                                    val cellValues = sampleLumaGridFromBuffer(
-                                        yBuf = rawBuf,
-                                        rowStride = actualStride,
-                                        codedW = actualCodedW,
-                                        codedH = actualCodedH,
-                                        rotationDegrees = clip.rotationDegrees,
-                                        uprightRect = probeRect,
-                                        gridDim = gridDim
+                                    val yOffsets = offsetCache.ensureLumaOffsets(
+                                        0, 0, actualCodedW, actualCodedH, actualStride, 1,
+                                        clip.rotationDegrees, probeRect, gridDim
                                     )
-                                    frameSamples.add(cellValues)
+                                    sampleLumaOffsets(
+                                        yBuf = rawBuf,
+                                        yOffsets = yOffsets,
+                                        numCells = numCells,
+                                        dstFlat = flatSamples,
+                                        dstOffset = dstBase
+                                    )
+                                    wroteFrame = true
                                 }
                             }
-                            val pct = ((bufferInfo.presentationTimeUs - startUs).toFloat() /
-                                totalDurationUs.toFloat()).coerceIn(0f, 1f)
-                            onProgress(pct)
+
+                            if (wroteFrame) {
+                                frameCount++
+                            }
+
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (nowMs - lastProgressMs >= 33L) {
+                                lastProgressMs = nowMs
+                                val pct = ((bufferInfo.presentationTimeUs - startUs).toFloat() /
+                                    totalDurationUs.toFloat()).coerceIn(0f, 1f)
+                                onProgress(pct)
+                            }
                         }
 
                         decoder.releaseOutputBuffer(outIdx, false)
@@ -222,18 +342,19 @@ object RoiSignalExtractor {
                 }
             }
 
-            val numFrames = frameSamples.size
-            if (numFrames < 16) return@withContext null
+            if (frameCount < 16) return@withContext null
 
-            val flat = FloatArray(numFrames * numCells)
-            for (f in 0 until numFrames) {
-                System.arraycopy(frameSamples[f], 0, flat, f * numCells, numCells)
+            val totalEntries = frameCount * numCells
+            val flat = if (totalEntries == flatSamples.size) {
+                flatSamples
+            } else {
+                flatSamples.copyOf(totalEntries)
             }
             onProgress(1f)
 
             NativeEvmBridge.analyzeFft(
                 flatCellTimeSeries = flat,
-                numFrames = numFrames,
+                numFrames = frameCount,
                 numCells = numCells,
                 sampleRateFps = clip.detectedFps,
                 minSearchHz = minSearchHz
@@ -245,15 +366,18 @@ object RoiSignalExtractor {
         }
     }
 
-    private fun sampleLumaGrid(
+    private fun sampleGridInto(
         image: Image,
         codedW: Int,
         codedH: Int,
         rotationDegrees: Int,
         uprightRect: AlignedPixelRect,
         gridDim: Int,
-        preferGreenChannel: Boolean
-    ): FloatArray {
+        preferGreenChannel: Boolean,
+        cache: OffsetCache,
+        dstFlat: FloatArray,
+        dstOffset: Int
+    ): Boolean {
         val yPlane = image.planes[0]
         val yBuf = yPlane.buffer
         val crop = image.cropRect
@@ -261,122 +385,80 @@ object RoiSignalExtractor {
         val cropTop = crop.top.coerceAtLeast(0)
         val effW = minOf(codedW, crop.width().takeIf { it > 0 } ?: codedW)
         val effH = minOf(codedH, crop.height().takeIf { it > 0 } ?: codedH)
+        val numCells = gridDim * gridDim
+
         if (!preferGreenChannel || image.planes.size < 3) {
-            return sampleLumaPlane(
-                yBuf = yBuf,
-                rowStride = yPlane.rowStride,
-                pixelStride = yPlane.pixelStride,
-                cropLeft = cropLeft,
-                cropTop = cropTop,
-                codedW = effW,
-                codedH = effH,
-                rotationDegrees = rotationDegrees,
-                uprightRect = uprightRect,
-                gridDim = gridDim
+            val yOffsets = cache.ensureLumaOffsets(
+                cropLeft, cropTop, effW, effH, yPlane.rowStride, yPlane.pixelStride,
+                rotationDegrees, uprightRect, gridDim
             )
+            sampleLumaOffsets(yBuf, yOffsets, numCells, dstFlat, dstOffset)
+            return true
         }
+
         // BT.601 Green-channel approximation for stronger rPPG skin-blood pulse SNR:
         // G ≈ Y - 0.344 * (U - 128) - 0.714 * (V - 128)
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
         val uBuf = uPlane.buffer
         val vBuf = vPlane.buffer
+        cache.ensureYuvOffsets(
+            cropLeft, cropTop, effW, effH,
+            yPlane.rowStride, yPlane.pixelStride,
+            uPlane.rowStride, uPlane.pixelStride,
+            vPlane.rowStride, vPlane.pixelStride,
+            rotationDegrees, uprightRect, gridDim
+        )
+
+        val yOffsets = cache.yOffsets
+        val uOffsets = cache.uOffsets
+        val vOffsets = cache.vOffsets
         val yLimit = yBuf.limit()
         val uLimit = uBuf.limit()
         val vLimit = vBuf.limit()
-        val out = FloatArray(gridDim * gridDim)
-        val cellW = max(1f, uprightRect.width.toFloat() / gridDim)
-        val cellH = max(1f, uprightRect.height.toFloat() / gridDim)
-        val subSamples = 3
 
-        for (gy in 0 until gridDim) {
-            for (gx in 0 until gridDim) {
-                var sum = 0f
-                var count = 0
-                for (sy in 0 until subSamples) {
-                    val uy = (uprightRect.top + (gy + (sy + 0.5f) / subSamples) * cellH).toInt()
-                    for (sx in 0 until subSamples) {
-                        val ux = (uprightRect.left + (gx + (sx + 0.5f) / subSamples) * cellW).toInt()
-                        val (cx, cy) = uprightToCoded(ux, uy, effW, effH, rotationDegrees)
-                        val yOff = (cropTop + cy) * yPlane.rowStride + (cropLeft + cx) * yPlane.pixelStride
-                        val uOff = ((cropTop + cy) / 2) * uPlane.rowStride + ((cropLeft + cx) / 2) * uPlane.pixelStride
-                        val vOff = ((cropTop + cy) / 2) * vPlane.rowStride + ((cropLeft + cx) / 2) * vPlane.pixelStride
-                        if (yOff in 0 until yLimit) {
-                            val yVal = (yBuf.get(yOff).toInt() and 0xFF).toFloat()
-                            val uVal = if (uOff in 0 until uLimit) (uBuf.get(uOff).toInt() and 0xFF) - 128f else 0f
-                            val vVal = if (vOff in 0 until vLimit) (vBuf.get(vOff).toInt() and 0xFF) - 128f else 0f
-                            val gVal = (yVal - 0.344f * uVal - 0.714f * vVal).coerceIn(0f, 255f)
-                            sum += gVal
-                            count++
-                        }
-                    }
+        var sIdx = 0
+        for (cell in 0 until numCells) {
+            var sum = 0f
+            var count = 0
+            for (s in 0 until SUB_CELL_SAMPLES) {
+                val yOff = yOffsets[sIdx]
+                val uOff = uOffsets[sIdx]
+                val vOff = vOffsets[sIdx]
+                sIdx++
+                if (yOff in 0 until yLimit) {
+                    val yVal = (yBuf.get(yOff).toInt() and 0xFF).toFloat()
+                    val uVal = if (uOff in 0 until uLimit) (uBuf.get(uOff).toInt() and 0xFF) - 128f else 0f
+                    val vVal = if (vOff in 0 until vLimit) (vBuf.get(vOff).toInt() and 0xFF) - 128f else 0f
+                    sum += (yVal - 0.344f * uVal - 0.714f * vVal).coerceIn(0f, 255f)
+                    count++
                 }
-                out[gy * gridDim + gx] = if (count > 0) sum / count else 0f
             }
+            dstFlat[dstOffset + cell] = if (count > 0) sum / count else 0f
         }
-        return out
+        return true
     }
 
-    private fun sampleLumaGridFromBuffer(
+    private fun sampleLumaOffsets(
         yBuf: ByteBuffer,
-        rowStride: Int,
-        codedW: Int,
-        codedH: Int,
-        rotationDegrees: Int,
-        uprightRect: AlignedPixelRect,
-        gridDim: Int
-    ): FloatArray {
-        return sampleLumaPlane(
-            yBuf = yBuf,
-            rowStride = rowStride,
-            pixelStride = 1,
-            cropLeft = 0,
-            cropTop = 0,
-            codedW = codedW,
-            codedH = codedH,
-            rotationDegrees = rotationDegrees,
-            uprightRect = uprightRect,
-            gridDim = gridDim
-        )
-    }
-
-    private fun sampleLumaPlane(
-        yBuf: ByteBuffer,
-        rowStride: Int,
-        pixelStride: Int,
-        cropLeft: Int,
-        cropTop: Int,
-        codedW: Int,
-        codedH: Int,
-        rotationDegrees: Int,
-        uprightRect: AlignedPixelRect,
-        gridDim: Int
-    ): FloatArray {
+        yOffsets: IntArray,
+        numCells: Int,
+        dstFlat: FloatArray,
+        dstOffset: Int
+    ) {
         val limit = yBuf.limit()
-        val out = FloatArray(gridDim * gridDim)
-        val cellW = max(1f, uprightRect.width.toFloat() / gridDim)
-        val cellH = max(1f, uprightRect.height.toFloat() / gridDim)
-
-        val subSamples = 3
-        for (gy in 0 until gridDim) {
-            for (gx in 0 until gridDim) {
-                var sum = 0f
-                var count = 0
-                for (sy in 0 until subSamples) {
-                    val uy = (uprightRect.top + (gy + (sy + 0.5f) / subSamples) * cellH).toInt()
-                    for (sx in 0 until subSamples) {
-                        val ux = (uprightRect.left + (gx + (sx + 0.5f) / subSamples) * cellW).toInt()
-                        val (cx, cy) = uprightToCoded(ux, uy, codedW, codedH, rotationDegrees)
-                        val offset = (cropTop + cy) * rowStride + (cropLeft + cx) * pixelStride
-                        if (offset in 0 until limit) {
-                            sum += (yBuf.get(offset).toInt() and 0xFF).toFloat()
-                            count++
-                        }
-                    }
+        var sIdx = 0
+        for (cell in 0 until numCells) {
+            var sum = 0f
+            var count = 0
+            for (s in 0 until SUB_CELL_SAMPLES) {
+                val off = yOffsets[sIdx++]
+                if (off in 0 until limit) {
+                    sum += (yBuf.get(off).toInt() and 0xFF).toFloat()
+                    count++
                 }
-                out[gy * gridDim + gx] = if (count > 0) sum / count else 0f
             }
+            dstFlat[dstOffset + cell] = if (count > 0) sum / count else 0f
         }
-        return out
     }
 }

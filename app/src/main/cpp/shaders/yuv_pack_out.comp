@@ -1,0 +1,72 @@
+#version 450
+
+// Portable 8x8 (64-invocation) workgroup; requires outW % 8 == 0 && outH % 2 == 0
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ReconBuffer {
+    vec4 reconPixels[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer OutI420Buffer {
+    uint packedWords[];
+};
+
+layout(push_constant) uniform PushConsts {
+    int outW;
+    int outH;
+} pc;
+
+uint quantizeByte(float v) {
+    return uint(clamp(v * 255.0 + 0.5, 0.0, 255.0));
+}
+
+void main() {
+    int wx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    int yWordsPerRow = pc.outW >> 2;
+    if (wx >= yWordsPerRow || gy >= pc.outH) return;
+
+    int baseX = wx << 2;
+    int rowIdx = gy * pc.outW + baseX;
+
+    uint y0 = quantizeByte(reconPixels[rowIdx + 0].r);
+    uint y1 = quantizeByte(reconPixels[rowIdx + 1].r);
+    uint y2 = quantizeByte(reconPixels[rowIdx + 2].r);
+    uint y3 = quantizeByte(reconPixels[rowIdx + 3].r);
+    packedWords[gy * yWordsPerRow + wx] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+
+    // Pack 4 half-resolution U and V samples in parallel using 2x2 area averaging
+    int uvWordsPerRow = pc.outW >> 3;
+    int uvH = pc.outH >> 1;
+    if (wx < uvWordsPerRow && gy < uvH) {
+        int yPlaneWords = (pc.outW * pc.outH) >> 2;
+        int uvPlaneWords = (uvWordsPerRow) * uvH;
+
+        uint uPacked = 0u;
+        uint vPacked = 0u;
+        int fy0 = gy << 1;
+        int fy1 = fy0 + 1;
+        int row0 = fy0 * pc.outW;
+        int row1 = fy1 * pc.outW;
+
+        for (int k = 0; k < 4; ++k) {
+            int ux = (wx << 2) + k;
+            int fx0 = ux << 1;
+            int fx1 = fx0 + 1;
+
+            vec2 uvAvg = 0.25 * (
+                reconPixels[row0 + fx0].gb +
+                reconPixels[row0 + fx1].gb +
+                reconPixels[row1 + fx0].gb +
+                reconPixels[row1 + fx1].gb
+            );
+
+            uPacked |= quantizeByte(uvAvg.x) << uint(k * 8);
+            vPacked |= quantizeByte(uvAvg.y) << uint(k * 8);
+        }
+
+        int uvWordOffset = gy * uvWordsPerRow + wx;
+        packedWords[yPlaneWords + uvWordOffset] = uPacked;
+        packedWords[yPlaneWords + uvPlaneWords + uvWordOffset] = vPacked;
+    }
+}

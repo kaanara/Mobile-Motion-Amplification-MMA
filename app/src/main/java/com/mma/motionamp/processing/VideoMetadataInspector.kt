@@ -2,6 +2,7 @@ package com.mma.motionamp.processing
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -63,8 +64,13 @@ object VideoMetadataInspector {
                 frameCountFps = snapFps(frameCount / (durationMs / 1000f))
             }
 
-            firstFrame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.getFrameAtTime(0L)
+            firstFrame = extractBoundedUprightFrame(
+                retriever = retriever,
+                timeUs = 0L,
+                codedWidth = codedWidth,
+                codedHeight = codedHeight,
+                rotationDegrees = rotationDegrees
+            )
         } finally {
             runCatching { retriever.release() }
         }
@@ -96,6 +102,84 @@ object VideoMetadataInspector {
             lensTag = lensTag,
             firstFrameBitmap = firstFrame
         )
+    }
+
+    /**
+     * Extracts a single upright preview Bitmap (bounded to 1920px long edge to keep UI memory low)
+     * at [timeUs] for the Analyze ROI canvas, compensating if an OEM MediaMetadataRetriever omits rotation.
+     */
+    suspend fun extractPreviewFrameAt(
+        context: Context,
+        uri: Uri,
+        localFile: File?,
+        timeUs: Long,
+        codedWidth: Int,
+        codedHeight: Int,
+        rotationDegrees: Int
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            if (localFile != null && localFile.exists()) {
+                retriever.setDataSource(localFile.absolutePath)
+            } else {
+                retriever.setDataSource(context, uri)
+            }
+            extractBoundedUprightFrame(
+                retriever = retriever,
+                timeUs = timeUs.coerceAtLeast(0L),
+                codedWidth = codedWidth,
+                codedHeight = codedHeight,
+                rotationDegrees = rotationDegrees
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun extractBoundedUprightFrame(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        codedWidth: Int,
+        codedHeight: Int,
+        rotationDegrees: Int
+    ): Bitmap? {
+        val maxEdge = 1920
+        val longEdge = maxOf(codedWidth, codedHeight).coerceAtLeast(1)
+        val raw = if (longEdge > maxEdge && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            val scale = maxEdge.toFloat() / longEdge.toFloat()
+            val dstW = (codedWidth * scale).roundToInt().coerceAtLeast(64)
+            val dstH = (codedHeight * scale).roundToInt().coerceAtLeast(64)
+            retriever.getScaledFrameAtTime(
+                timeUs,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                dstW,
+                dstH
+            )
+        } else {
+            null
+        } ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: retriever.getFrameAtTime(timeUs)
+            ?: return null
+
+        val normRot = ((rotationDegrees % 360) + 360) % 360
+        val expectsSwapped = normRot == 90 || normRot == 270
+        val uprightW = if (expectsSwapped) codedHeight else codedWidth
+        val uprightH = if (expectsSwapped) codedWidth else codedHeight
+
+        val needsQuarterTurn = expectsSwapped &&
+            uprightW != uprightH &&
+            ((raw.width > raw.height) != (uprightW > uprightH))
+
+        return if (needsQuarterTurn) {
+            val matrix = Matrix().apply { postRotate(normRot.toFloat()) }
+            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true).also { rotated ->
+                if (rotated !== raw) raw.recycle()
+            }
+        } else {
+            raw
+        }
     }
 
     private fun snapFps(rawFps: Float): Float {

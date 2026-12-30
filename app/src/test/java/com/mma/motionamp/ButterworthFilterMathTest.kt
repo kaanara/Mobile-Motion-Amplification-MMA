@@ -111,6 +111,22 @@ class ButterworthFilterMathTest {
             maxDelta = 0.45f
         )
         assertTrue(motionOut > 0.20f && motionOut <= 0.45f)
+
+        // Odd symmetry & exact clamping for large positive/negative motion
+        val negOut = NativeEvmBridge.applyTemporalCoringAndSoftClip(
+            y = -4.0f * tau,
+            gain = 80f,
+            tau = tau,
+            maxDelta = 0.45f
+        )
+        assertEquals(-motionOut, negOut, 1e-6f)
+        val satOut = NativeEvmBridge.applyTemporalCoringAndSoftClip(
+            y = 1.0f,
+            gain = 200f,
+            tau = tau,
+            maxDelta = 0.45f
+        )
+        assertEquals(0.45f, satOut, 1e-6f)
     }
 
     private fun measureSteadyStateSineGain(

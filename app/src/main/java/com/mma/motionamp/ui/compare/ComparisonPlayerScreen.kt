@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -80,6 +79,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.mma.motionamp.domain.model.EvmRenderOutput
 import com.mma.motionamp.domain.model.ProcessingResolutionMode
 import com.mma.motionamp.domain.model.VideoClipMeta
+import com.mma.motionamp.ui.analyze.computeFittedViewportSize
 import com.mma.motionamp.ui.theme.AmberPeak
 import com.mma.motionamp.ui.theme.CyanContainer
 import com.mma.motionamp.ui.theme.CyanPrimary
@@ -231,14 +231,6 @@ fun ComparisonPlayerScreen(
         }
     }
 
-    val videoAspect = remember(renderOutput.width, renderOutput.height) {
-        if (renderOutput.width > 0 && renderOutput.height > 0) {
-            (renderOutput.width.toFloat() / renderOutput.height.toFloat()).coerceIn(0.5f, 2.2f)
-        } else {
-            16f / 9f
-        }
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -323,90 +315,102 @@ fun ComparisonPlayerScreen(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 370.dp)
-                    .aspectRatio(videoAspect)
+                    .heightIn(max = 440.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(Color.Black)
-                    .pointerInput(Unit) {
-                        detectHorizontalDragGestures { change, dragAmount ->
-                            change.consume()
-                            hasDraggedWipe = true
-                            val w = size.width.toFloat().coerceAtLeast(1f)
-                            splitFraction = (splitFraction + dragAmount / w).coerceIn(0.05f, 0.95f)
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                val (fittedW, fittedH) = computeFittedViewportSize(
+                    maxWidth = maxWidth.value,
+                    maxHeight = minOf(maxHeight.value, 440f),
+                    videoWidth = renderOutput.width,
+                    videoHeight = renderOutput.height
+                )
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .size(width = fittedW.dp, height = fittedH.dp)
+                        .pointerInput(Unit) {
+                            detectHorizontalDragGestures { change, dragAmount ->
+                                change.consume()
+                                hasDraggedWipe = true
+                                val w = size.width.toFloat().coerceAtLeast(1f)
+                                splitFraction = (splitFraction + dragAmount / w).coerceIn(0.05f, 0.95f)
+                            }
+                        }
+                ) {
+                    val boxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+
+                    ExoTextureSurface(player = originalPlayer, modifier = Modifier.fillMaxSize())
+                    ExoTextureSurface(
+                        player = magnifiedPlayer,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(rightClipShape)
+                    )
+
+                    val dividerPx = (boxWidthPx * splitFraction).roundToInt()
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(dividerPx - 1, 0) }
+                            .width(2.5.dp)
+                            .fillMaxHeight()
+                            .background(CyanPrimary)
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset { IntOffset(dividerPx - 20.dp.roundToPx(), 0) }
+                            .size(40.dp),
+                        shape = CircleShape,
+                        color = CyanPrimary,
+                        shadowElevation = 6.dp
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ChevronLeft,
+                                contentDescription = null,
+                                tint = Color(0xFF001F27),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                tint = Color(0xFF001F27),
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
-            ) {
-                val boxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
 
-                ExoTextureSurface(player = originalPlayer, modifier = Modifier.fillMaxSize())
-                ExoTextureSurface(
-                    player = magnifiedPlayer,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(rightClipShape)
-                )
+                    VideoCornerLabel("ORIGINAL", Alignment.TopStart, Color.White)
+                    VideoCornerLabel(
+                        "MAGNIFIED ${renderOutput.paramsUsed.alpha.roundToInt()}×",
+                        Alignment.TopEnd,
+                        AmberPeak
+                    )
 
-                val dividerPx = (boxWidthPx * splitFraction).roundToInt()
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(dividerPx - 1, 0) }
-                        .width(2.5.dp)
-                        .fillMaxHeight()
-                        .background(CyanPrimary)
-                )
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .offset { IntOffset(dividerPx - 20.dp.roundToPx(), 0) }
-                        .size(40.dp),
-                    shape = CircleShape,
-                    color = CyanPrimary,
-                    shadowElevation = 6.dp
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !hasDraggedWipe,
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.ChevronLeft,
-                            contentDescription = null,
-                            tint = Color(0xFF001F27),
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = null,
-                            tint = Color(0xFF001F27),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                VideoCornerLabel("ORIGINAL", Alignment.TopStart, Color.White)
-                VideoCornerLabel(
-                    "MAGNIFIED ${renderOutput.paramsUsed.alpha.roundToInt()}×",
-                    Alignment.TopEnd,
-                    AmberPeak
-                )
-
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !hasDraggedWipe,
-                    exit = fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 10.dp)
-                ) {
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.68f),
-                        shape = RoundedCornerShape(20.dp)
-                    ) {
-                        Text(
-                            text = "Drag handle to compare",
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            color = Color.White.copy(alpha = 0.9f),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.68f),
+                            shape = RoundedCornerShape(20.dp)
+                        ) {
+                            Text(
+                                text = "Drag handle to compare",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
                     }
                 }
             }
@@ -414,28 +418,48 @@ fun ComparisonPlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(250.dp),
+                    .height(270.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black)
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
                 ) {
-                    ExoTextureSurface(player = originalPlayer, modifier = Modifier.fillMaxSize())
+                    val (ow, oh) = computeFittedViewportSize(
+                        maxWidth = maxWidth.value,
+                        maxHeight = maxHeight.value,
+                        videoWidth = sourceClip.uprightWidth,
+                        videoHeight = sourceClip.uprightHeight
+                    )
+                    ExoTextureSurface(
+                        player = originalPlayer,
+                        modifier = Modifier.size(width = ow.dp, height = oh.dp)
+                    )
                     VideoCornerLabel("ORIGINAL", Alignment.TopStart, Color.White)
                 }
 
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black)
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
                 ) {
-                    ExoTextureSurface(player = magnifiedPlayer, modifier = Modifier.fillMaxSize())
+                    val (mw, mh) = computeFittedViewportSize(
+                        maxWidth = maxWidth.value,
+                        maxHeight = maxHeight.value,
+                        videoWidth = renderOutput.width,
+                        videoHeight = renderOutput.height
+                    )
+                    ExoTextureSurface(
+                        player = magnifiedPlayer,
+                        modifier = Modifier.size(width = mw.dp, height = mh.dp)
+                    )
                     VideoCornerLabel(
                         if (isRoiCropRender) "ROI ${renderOutput.paramsUsed.alpha.roundToInt()}×"
                         else "EVM ${renderOutput.paramsUsed.alpha.roundToInt()}×",

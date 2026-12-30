@@ -8,12 +8,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -111,18 +113,13 @@ fun PrecisionRoiCanvas(
     var isPointerActiveOrHovering by remember { mutableStateOf(false) }
     var activeInputIsStylus by remember { mutableStateOf(roiSelection.isStylusInput) }
     var lastStylusDetected by remember { mutableStateOf(roiSelection.isStylusInput) }
+    var expandedViewport by remember { mutableStateOf(false) }
 
     val alignedCrop = remember(roiSelection, uprightWidth, uprightHeight) {
         roiSelection.toAlignedPixelRect(uprightWidth, uprightHeight)
     }
 
-    val safeAspect = remember(uprightWidth, uprightHeight) {
-        if (uprightWidth > 0 && uprightHeight > 0) {
-            (uprightWidth.toFloat() / uprightHeight.toFloat()).coerceIn(0.48f, 2.35f)
-        } else {
-            16f / 9f
-        }
-    }
+    val maxViewportHeight = if (expandedViewport) 580.dp else 420.dp
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         FlowRow(
@@ -213,6 +210,38 @@ fun PrecisionRoiCanvas(
                 }
 
                 Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { expandedViewport = !expandedViewport },
+                    color = if (expandedViewport) CyanContainer else Surface2,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (expandedViewport) CyanPrimary.copy(alpha = 0.65f) else SubtleBorder
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (expandedViewport) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                            contentDescription = "Toggle Full Frame Height",
+                            tint = if (expandedViewport) CyanPrimary else MutedText,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = if (expandedViewport) "Compact" else "Expand",
+                            color = if (expandedViewport) CyanPrimary else MutedText,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Surface(
                     color = if (lastStylusDetected) {
                         EmeraldLock.copy(alpha = 0.16f)
                     } else {
@@ -248,15 +277,26 @@ fun PrecisionRoiCanvas(
             )
         }
 
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 330.dp)
-                .aspectRatio(safeAspect)
+                .heightIn(max = maxViewportHeight)
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFF04060A))
-                .onSizeChanged { canvasSize = it }
-                .pointerInteropFilter { event ->
+                .background(Color(0xFF04060A)),
+            contentAlignment = Alignment.Center
+        ) {
+            val (fittedW, fittedH) = computeFittedViewportSize(
+                maxWidth = maxWidth.value,
+                maxHeight = min(maxHeight.value, maxViewportHeight.value),
+                videoWidth = uprightWidth,
+                videoHeight = uprightHeight
+            )
+
+            Box(
+                modifier = Modifier
+                    .size(width = fittedW.dp, height = fittedH.dp)
+                    .onSizeChanged { canvasSize = it }
+                    .pointerInteropFilter { event ->
                     val w = canvasSize.width.toFloat()
                     val h = canvasSize.height.toFloat()
                     if (w <= 1f || h <= 1f) return@pointerInteropFilter false
@@ -539,34 +579,59 @@ fun PrecisionRoiCanvas(
                     )
                 }
             }
-
-            // Bottom telemetry readout
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(8.dp),
-                color = Color.Black.copy(alpha = 0.74f),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                val readout = when {
-                    heatmapResult != null && showHeatmapOverlay ->
-                        "Hotspot: ${"%.1f".format(heatmapResult.peakFrequencyHz)} Hz (+${"%.1f".format(heatmapResult.peakSnrDb)} dB) • ROI ${alignedCrop.width}×${alignedCrop.height}"
-                    roiSelection.mode == RoiMode.BOX ->
-                        "ROI ${alignedCrop.width}×${alignedCrop.height} px • Drag corners or inside"
-                    else -> {
-                        val px = (roiSelection.normCenterX * uprightWidth).roundToInt()
-                        val py = (roiSelection.normCenterY * uprightHeight).roundToInt()
-                        "Probe ($px, $py) px • Patch ${alignedCrop.width}×${alignedCrop.height}"
-                    }
-                }
-                Text(
-                    text = readout,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
         }
+        }
+
+        // Bottom telemetry readout placed below the full video frame so corners remain unobstructed
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = Surface2,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, SubtleBorder)
+        ) {
+            val readout = when {
+                heatmapResult != null && showHeatmapOverlay ->
+                    "Hotspot: ${"%.1f".format(heatmapResult.peakFrequencyHz)} Hz (+${"%.1f".format(heatmapResult.peakSnrDb)} dB) • ROI ${alignedCrop.width}×${alignedCrop.height}"
+                roiSelection.mode == RoiMode.BOX ->
+                    "ROI ${alignedCrop.width}×${alignedCrop.height} px • Drag corners or inside"
+                else -> {
+                    val px = (roiSelection.normCenterX * uprightWidth).roundToInt()
+                    val py = (roiSelection.normCenterY * uprightHeight).roundToInt()
+                    "Probe ($px, $py) px • Patch ${alignedCrop.width}×${alignedCrop.height}"
+                }
+            }
+            Text(
+                text = readout,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                color = Color.White,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+    }
+}
+
+/**
+ * Computes exact unclipped fitted `(width, height)` inside `[maxWidth, maxHeight]` preserving
+ * true video aspect ratio without Compose `fillMaxWidth` + `heightIn(max)` conflicts.
+ */
+fun computeFittedViewportSize(
+    maxWidth: Float,
+    maxHeight: Float,
+    videoWidth: Int,
+    videoHeight: Int
+): Pair<Float, Float> {
+    val safeMaxW = maxWidth.coerceAtLeast(1f)
+    val safeMaxH = maxHeight.coerceAtLeast(1f)
+    val aspect = if (videoWidth > 0 && videoHeight > 0) {
+        (videoWidth.toFloat() / videoHeight.toFloat()).coerceIn(0.20f, 5.0f)
+    } else {
+        16f / 9f
+    }
+    val heightAtMaxWidth = safeMaxW / aspect
+    return if (heightAtMaxWidth <= safeMaxH) {
+        safeMaxW to heightAtMaxWidth
+    } else {
+        (safeMaxH * aspect) to safeMaxH
     }
 }

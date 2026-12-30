@@ -243,50 +243,50 @@ std::vector<HeatmapTileOutput> FftSpectrumAnalyzer::analyzeHeatmapGrid(
 
     results.resize(numTiles);
 
-    std::vector<double> powerSum(ctx.numBins, 0.0);
-    std::vector<float> dftIn(ctx.nfft, 0.0f);
-    std::vector<float> dftSpec(ctx.nfft, 0.0f);
-    std::vector<float> rawAmp(ctx.numBins, 0.0f);
-    std::vector<float> noiseSample;
-    noiseSample.reserve(maxSearchBin - minSearchBin + 1);
+    cv::parallel_for_(cv::Range(0, numTiles), [&](const cv::Range& range) {
+        std::vector<double> powerSum(ctx.numBins, 0.0);
+        std::vector<float> dftIn(ctx.nfft, 0.0f);
+        std::vector<float> dftSpec(ctx.nfft, 0.0f);
+        std::vector<float> noiseSample;
+        noiseSample.reserve(maxSearchBin - minSearchBin + 1);
 
-    for (int tile = 0; tile < numTiles; ++tile) {
-        std::fill(powerSum.begin(), powerSum.end(), 0.0);
-        const int baseCol = tile * cellsPerTile;
-        for (int c = 0; c < cellsPerTile; ++c) {
-            accumulateCellPower(ctx, flatTileCellSeries, totalCols, baseCol + c, dftIn, dftSpec, powerSum);
-        }
-
-        float maxAmp = 1e-7f;
-        int bestBin = minSearchBin;
-        noiseSample.clear();
-
-        for (int k = minSearchBin; k <= maxSearchBin; ++k) {
-            const float amp = static_cast<float>(
-                std::sqrt(powerSum[k] / static_cast<double>(cellsPerTile))
-            ) * ctx.scale;
-            rawAmp[k] = amp;
-            if (amp > maxAmp) {
-                maxAmp = amp;
-                bestBin = k;
+        for (int tile = range.start; tile < range.end; ++tile) {
+            std::fill(powerSum.begin(), powerSum.end(), 0.0);
+            const int baseCol = tile * cellsPerTile;
+            for (int c = 0; c < cellsPerTile; ++c) {
+                accumulateCellPower(ctx, flatTileCellSeries, totalCols, baseCol + c, dftIn, dftSpec, powerSum);
             }
-            noiseSample.push_back(20.0f * std::log10(std::max(amp, 1e-6f)));
-        }
 
-        float medianDb = -80.0f;
-        if (!noiseSample.empty()) {
-            std::nth_element(noiseSample.begin(), noiseSample.begin() + noiseSample.size() / 2, noiseSample.end());
-            medianDb = noiseSample[noiseSample.size() / 2];
-        }
-        const float domDb = 20.0f * std::log10(std::max(maxAmp, 1e-6f));
-        const float snrDb = std::max(0.0f, domDb - medianDb);
+            float maxAmp = 1e-7f;
+            int bestBin = minSearchBin;
+            noiseSample.clear();
 
-        // Weight amplitude by SNR prominence so rhythmic edges stand out clearly over sensor grain
-        const float snrWeight = std::clamp(snrDb / 6.0f, 0.15f, 3.0f);
-        results[tile].score = maxAmp * snrWeight;
-        results[tile].dominantHz = static_cast<float>(bestBin) * ctx.df;
-        results[tile].snrDb = snrDb;
-    }
+            for (int k = minSearchBin; k <= maxSearchBin; ++k) {
+                const float amp = static_cast<float>(
+                    std::sqrt(powerSum[k] / static_cast<double>(cellsPerTile))
+                ) * ctx.scale;
+                if (amp > maxAmp) {
+                    maxAmp = amp;
+                    bestBin = k;
+                }
+                noiseSample.push_back(20.0f * std::log10(std::max(amp, 1e-6f)));
+            }
+
+            float medianDb = -80.0f;
+            if (!noiseSample.empty()) {
+                std::nth_element(noiseSample.begin(), noiseSample.begin() + noiseSample.size() / 2, noiseSample.end());
+                medianDb = noiseSample[noiseSample.size() / 2];
+            }
+            const float domDb = 20.0f * std::log10(std::max(maxAmp, 1e-6f));
+            const float snrDb = std::max(0.0f, domDb - medianDb);
+
+            // Weight amplitude by SNR prominence so rhythmic edges stand out clearly over sensor grain
+            const float snrWeight = std::clamp(snrDb / 6.0f, 0.15f, 3.0f);
+            results[tile].score = maxAmp * snrWeight;
+            results[tile].dominantHz = static_cast<float>(bestBin) * ctx.df;
+            results[tile].snrDb = snrDb;
+        }
+    });
 
     return results;
 }

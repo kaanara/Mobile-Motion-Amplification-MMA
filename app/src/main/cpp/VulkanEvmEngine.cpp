@@ -1,6 +1,5 @@
 #include "VulkanEvmEngine.h"
 #include <android/log.h>
-#include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cstring>
 
@@ -11,6 +10,10 @@
 namespace mma {
 
 namespace {
+
+static const uint32_t kYuvIngestSpv[] = {
+#include "yuv_ingest.spv.inc"
+};
 
 static const uint32_t kPyrDownSpv[] = {
 #include "pyr_down.spv.inc"
@@ -26,6 +29,24 @@ static const uint32_t kIirAmplifySpv[] = {
 
 static const uint32_t kPyrUpAddSpv[] = {
 #include "pyr_up_add.spv.inc"
+};
+
+static const uint32_t kYuvPackOutSpv[] = {
+#include "yuv_pack_out.spv.inc"
+};
+
+struct YuvIngestPC {
+    int32_t srcW;
+    int32_t srcH;
+    int32_t outW;
+    int32_t outH;
+    int32_t rotationDegrees;
+    int32_t enableCrop;
+    int32_t cropLeft;
+    int32_t cropTop;
+    int32_t cropWidth;
+    int32_t cropHeight;
+    int32_t denoiseStrength;
 };
 
 struct PyrDownPC {
@@ -64,8 +85,17 @@ struct PyrUpAddPC {
     int32_t clampFinal;
 };
 
+struct YuvPackOutPC {
+    int32_t outW;
+    int32_t outH;
+};
+
 inline uint32_t divUp(int total, int groupSize) {
     return static_cast<uint32_t>((total + groupSize - 1) / groupSize);
+}
+
+inline VkDeviceSize alignUp4(VkDeviceSize bytes) {
+    return ((bytes + 3) / 4) * 4;
 }
 
 void cmdComputeBarrier(VkCommandBuffer cmd) {
@@ -96,11 +126,32 @@ VulkanEvmEngine::~VulkanEvmEngine() {
 bool VulkanEvmEngine::initialize(const EvmConfig& config) {
     release();
 
-    config_ = config;
-    config_.pyramidLevels = std::clamp(config.pyramidLevels, 3, 5);
-    if (!preproc_.configure(config_)) {
+    if (config.srcWidth < 2 || config.srcHeight < 2 ||
+        config.outWidth < 16 || config.outHeight < 16 ||
+        (config.srcWidth & 1) != 0 || (config.srcHeight & 1) != 0 ||
+        (config.outWidth & 7) != 0 || (config.outHeight & 1) != 0) {
         return false;
     }
+
+    config_ = config;
+    config_.pyramidLevels = std::clamp(config.pyramidLevels, 3, 5);
+    config_.rotationDegrees = ((config.rotationDegrees % 360) + 360) % 360;
+
+    const int uprightW = (config_.rotationDegrees == 90 || config_.rotationDegrees == 270)
+        ? config_.srcHeight : config_.srcWidth;
+    const int uprightH = (config_.rotationDegrees == 90 || config_.rotationDegrees == 270)
+        ? config_.srcWidth : config_.srcHeight;
+    if (config_.enableCrop && config_.cropWidth > 0 && config_.cropHeight > 0) {
+        config_.cropLeft = std::clamp(config_.cropLeft & ~1, 0, std::max(0, uprightW - 2));
+        config_.cropTop = std::clamp(config_.cropTop & ~1, 0, std::max(0, uprightH - 2));
+        config_.cropWidth = std::clamp(config_.cropWidth & ~1, 2, uprightW - config_.cropLeft);
+        config_.cropHeight = std::clamp(config_.cropHeight & ~1, 2, uprightH - config_.cropTop);
+    }
+
+    inI420Bytes_ = static_cast<size_t>(config_.srcWidth) * config_.srcHeight +
+                   2 * static_cast<size_t>(config_.srcWidth / 2) * (config_.srcHeight / 2);
+    outI420Bytes_ = static_cast<size_t>(config_.outWidth) * config_.outHeight +
+                    2 * static_cast<size_t>(config_.outWidth / 2) * (config_.outHeight / 2);
 
     biquad_ = IirBandpassFilter::designButterworth2ndOrder(
         config_.lowHz,
@@ -119,9 +170,9 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "MMA_EVM";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 1, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(1, 2, 0);
     appInfo.pEngineName = "VulkanComputeEVM";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 1, 0);
+    appInfo.engineVersion = VK_MAKE_VERSION(1, 2, 0);
     appInfo.apiVersion = VK_API_VERSION_1_0;
 
     VkInstanceCreateInfo instInfo{};
@@ -186,14 +237,13 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
         return false;
     }
 
-    // Validate compute limits for 8x8 workgroups, push constants, and level-0 storage buffer size
     const VkDeviceSize level0Bytes = static_cast<VkDeviceSize>(config_.outWidth) *
                                      static_cast<VkDeviceSize>(config_.outHeight) *
                                      sizeof(float) * 4;
     if (bestProps.limits.maxComputeWorkGroupInvocations < 64 ||
         bestProps.limits.maxComputeWorkGroupSize[0] < 8 ||
         bestProps.limits.maxComputeWorkGroupSize[1] < 8 ||
-        bestProps.limits.maxPushConstantsSize < sizeof(IirAmplifyPC) ||
+        bestProps.limits.maxPushConstantsSize < std::max(sizeof(IirAmplifyPC), sizeof(YuvIngestPC)) ||
         level0Bytes > bestProps.limits.maxStorageBufferRange) {
         ALOGW("Vulkan GPU %s limits insufficient for %dx%d compute EVM; falling back to OpenCV CPU",
               deviceName_.c_str(), config_.outWidth, config_.outHeight);
@@ -203,8 +253,8 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
 
     nonCoherentAtomSize_ = std::max<VkDeviceSize>(1, bestProps.limits.nonCoherentAtomSize);
 
-    // Verify total pyramid memory fits comfortably within 45% of largest DEVICE_LOCAL heap
-    VkDeviceSize totalPyramidBytes = 0;
+    // Check DEVICE_LOCAL heap budget before allocation
+    VkDeviceSize totalPyramidBytes = inI420Bytes_ + outI420Bytes_;
     {
         int lw = config_.outWidth;
         int lh = config_.outHeight;
@@ -213,7 +263,6 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
             const VkDeviceSize b = static_cast<VkDeviceSize>(lw) *
                                    static_cast<VkDeviceSize>(lh) *
                                    sizeof(float) * 4;
-            // gaussBufs_ has L+1 levels; lap, state1, state2, magLap, recon each have L levels
             totalPyramidBytes += (l < L) ? (b * 6) : b;
             lw = std::max(2, (lw + 1) / 2);
             lh = std::max(2, (lh + 1) / 2);
@@ -258,21 +307,23 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
     VkCommandPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     poolInfo.queueFamilyIndex = computeQueueFamilyIdx_;
-    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     if (vkCreateCommandPool(device_, &poolInfo, nullptr, &commandPool_) != VK_SUCCESS) {
         release();
         return false;
     }
 
+    VkCommandBuffer cmdBufs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkCommandBufferAllocateInfo cbAlloc{};
     cbAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbAlloc.commandPool = commandPool_;
     cbAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbAlloc.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(device_, &cbAlloc, &commandBuffer_) != VK_SUCCESS) {
+    cbAlloc.commandBufferCount = 2;
+    if (vkAllocateCommandBuffers(device_, &cbAlloc, cmdBufs) != VK_SUCCESS) {
         release();
         return false;
     }
+    cmdFirstFrame_ = cmdBufs[0];
+    cmdSteady_ = cmdBufs[1];
 
     VkFenceCreateInfo fenceInfo{};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -281,16 +332,19 @@ bool VulkanEvmEngine::initialize(const EvmConfig& config) {
         return false;
     }
 
-    if (!buildPipelines() || !allocatePyramidBuffersAndDescriptors()) {
-        ALOGW("Failed building Vulkan compute pipelines or buffers");
+    if (!buildPipelines() || !allocatePyramidBuffersAndDescriptors() ||
+        !recordCommandBuffer(cmdFirstFrame_, true) ||
+        !recordCommandBuffer(cmdSteady_, false)) {
+        ALOGW("Failed building Vulkan GPU pipelines, buffers, or pre-recorded command buffers");
         release();
         return false;
     }
 
     isFirstFrame_ = true;
     initialized_ = true;
-    ALOGI("Initialized Vulkan Compute EVM on GPU: %s (%dx%d, levels=%d)",
-          deviceName_.c_str(), config_.outWidth, config_.outHeight, config_.pyramidLevels);
+    ALOGI("Initialized GPU-Direct Vulkan Compute EVM on %s (%dx%d -> %dx%d, levels=%d)",
+          deviceName_.c_str(), config_.srcWidth, config_.srcHeight,
+          config_.outWidth, config_.outHeight, config_.pyramidLevels);
     return true;
 }
 
@@ -339,10 +393,12 @@ bool VulkanEvmEngine::buildPipelines() {
         return vkCreatePipelineLayout(device_, &info, nullptr, &outLayout) == VK_SUCCESS;
     };
 
-    if (!makePipeLayout(layout2Buf_, sizeof(PyrDownPC), pipeLayoutDown_) ||
+    if (!makePipeLayout(layout2Buf_, sizeof(YuvIngestPC), pipeLayoutIngest_) ||
+        !makePipeLayout(layout2Buf_, sizeof(PyrDownPC), pipeLayoutDown_) ||
         !makePipeLayout(layout3Buf_, sizeof(PyrLapPC), pipeLayoutLap_) ||
         !makePipeLayout(layout4Buf_, sizeof(IirAmplifyPC), pipeLayoutIir_) ||
-        !makePipeLayout(layout3Buf_, sizeof(PyrUpAddPC), pipeLayoutUpAdd_)) {
+        !makePipeLayout(layout3Buf_, sizeof(PyrUpAddPC), pipeLayoutUpAdd_) ||
+        !makePipeLayout(layout2Buf_, sizeof(YuvPackOutPC), pipeLayoutPackOut_)) {
         return false;
     }
 
@@ -366,10 +422,12 @@ bool VulkanEvmEngine::buildPipelines() {
         return res == VK_SUCCESS;
     };
 
-    return makeComputePipe(kPyrDownSpv, sizeof(kPyrDownSpv), pipeLayoutDown_, pipeDown_) &&
+    return makeComputePipe(kYuvIngestSpv, sizeof(kYuvIngestSpv), pipeLayoutIngest_, pipeIngest_) &&
+           makeComputePipe(kPyrDownSpv, sizeof(kPyrDownSpv), pipeLayoutDown_, pipeDown_) &&
            makeComputePipe(kPyrLaplacianSpv, sizeof(kPyrLaplacianSpv), pipeLayoutLap_, pipeLap_) &&
            makeComputePipe(kIirAmplifySpv, sizeof(kIirAmplifySpv), pipeLayoutIir_, pipeIir_) &&
-           makeComputePipe(kPyrUpAddSpv, sizeof(kPyrUpAddSpv), pipeLayoutUpAdd_, pipeUpAdd_);
+           makeComputePipe(kPyrUpAddSpv, sizeof(kPyrUpAddSpv), pipeLayoutUpAdd_, pipeUpAdd_) &&
+           makeComputePipe(kYuvPackOutSpv, sizeof(kYuvPackOutSpv), pipeLayoutPackOut_, pipePackOut_);
 }
 
 uint32_t VulkanEvmEngine::findMemoryType(
@@ -394,6 +452,7 @@ bool VulkanEvmEngine::createBuffer(
     VkDeviceSize sizeBytes,
     VkBufferUsageFlags usage,
     VkMemoryPropertyFlags props,
+    bool preferCached,
     GpuBuffer& out
 ) {
     VkBufferCreateInfo bufInfo{};
@@ -415,15 +474,32 @@ bool VulkanEvmEngine::createBuffer(
     vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
 
     if (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-        // 1. Prefer unified DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (zero-copy mobile UMA)
-        memTypeIdx = findMemoryType(
-            memReq.memoryTypeBits,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        if (preferCached) {
+            // Readback path: prefer HOST_CACHED so CPU memcpy reads hit cache lines at full memory speed
+            memTypeIdx = findMemoryType(
+                memReq.memoryTypeBits,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            &found
-        );
-        // 2. Fallback: HOST_VISIBLE | HOST_COHERENT
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                &found
+            );
+            if (!found) {
+                memTypeIdx = findMemoryType(
+                    memReq.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                    &found
+                );
+            }
+        }
+        if (!found) {
+            memTypeIdx = findMemoryType(
+                memReq.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                &found
+            );
+        }
         if (!found) {
             memTypeIdx = findMemoryType(
                 memReq.memoryTypeBits,
@@ -431,7 +507,6 @@ bool VulkanEvmEngine::createBuffer(
                 &found
             );
         }
-        // 3. Fallback: non-coherent HOST_VISIBLE (explicit flush/invalidate on submit/readback)
         if (!found) {
             memTypeIdx = findMemoryType(
                 memReq.memoryTypeBits,
@@ -505,6 +580,15 @@ bool VulkanEvmEngine::allocatePyramidBuffersAndDescriptors() {
         h = std::max(2, (h + 1) / 2);
     }
 
+    constexpr VkBufferUsageFlags kStorageUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    constexpr VkMemoryPropertyFlags kHostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr VkMemoryPropertyFlags kDeviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+    if (!createBuffer(alignUp4(inI420Bytes_), kStorageUsage, kHostVisible, false, inI420Buf_) ||
+        !createBuffer(alignUp4(outI420Bytes_), kStorageUsage, kHostVisible, true, outI420Buf_)) {
+        return false;
+    }
+
     gaussBufs_.resize(L + 1);
     lapBufs_.resize(L);
     state1Bufs_.resize(L);
@@ -512,40 +596,45 @@ bool VulkanEvmEngine::allocatePyramidBuffersAndDescriptors() {
     magLapBufs_.resize(L);
     reconBufs_.resize(L);
 
-    constexpr VkBufferUsageFlags kStorageUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    constexpr VkMemoryPropertyFlags kHostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-    constexpr VkMemoryPropertyFlags kDeviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-
     for (int l = 0; l <= L; ++l) {
         const VkDeviceSize bytes = static_cast<VkDeviceSize>(levelDims_[l].width) *
                                    static_cast<VkDeviceSize>(levelDims_[l].height) *
                                    sizeof(float) * 4;
-        const VkMemoryPropertyFlags gProps = (l == 0) ? kHostVisible : kDeviceLocal;
-        if (!createBuffer(bytes, kStorageUsage, gProps, gaussBufs_[l])) return false;
+        if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, false, gaussBufs_[l])) return false;
 
         if (l < L) {
-            if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, lapBufs_[l])) return false;
-            if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, state1Bufs_[l])) return false;
-            if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, state2Bufs_[l])) return false;
-            if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, magLapBufs_[l])) return false;
-            const VkMemoryPropertyFlags rProps = (l == 0) ? kHostVisible : kDeviceLocal;
-            if (!createBuffer(bytes, kStorageUsage, rProps, reconBufs_[l])) return false;
+            if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, false, lapBufs_[l])) return false;
+            if (levelAlphas_[l] > 0.0f) {
+                if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, false, state1Bufs_[l])) return false;
+                if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, false, state2Bufs_[l])) return false;
+                if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, false, magLapBufs_[l])) return false;
+            }
+            if (!createBuffer(bytes, kStorageUsage, kDeviceLocal, false, reconBufs_[l])) return false;
         }
     }
 
-    // 4 descriptor sets per level (Down: 2, Lap: 3, IIR: 4, UpAdd: 3 => 12 storage buffer descriptors/level)
+    // 4 sets per level (L*12 descriptors) + Ingest (2) + PackOut (2)
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = static_cast<uint32_t>(L * 12);
+    poolSize.descriptorCount = static_cast<uint32_t>(L * 12 + 4);
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = static_cast<uint32_t>(L * 4);
+    poolInfo.maxSets = static_cast<uint32_t>(L * 4 + 2);
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
     if (vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_) != VK_SUCCESS) {
         return false;
     }
+
+    auto allocSingleSet = [&](VkDescriptorSetLayout layout, VkDescriptorSet& outSet) -> bool {
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = descriptorPool_;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &layout;
+        return vkAllocateDescriptorSets(device_, &ai, &outSet) == VK_SUCCESS;
+    };
 
     auto allocSets = [&](VkDescriptorSetLayout layout, std::vector<VkDescriptorSet>& outSets) -> bool {
         outSets.resize(L);
@@ -558,7 +647,9 @@ bool VulkanEvmEngine::allocatePyramidBuffersAndDescriptors() {
         return vkAllocateDescriptorSets(device_, &ai, outSets.data()) == VK_SUCCESS;
     };
 
-    if (!allocSets(layout2Buf_, setsDown_) ||
+    if (!allocSingleSet(layout2Buf_, setIngest_) ||
+        !allocSingleSet(layout2Buf_, setPackOut_) ||
+        !allocSets(layout2Buf_, setsDown_) ||
         !allocSets(layout3Buf_, setsLap_) ||
         !allocSets(layout4Buf_, setsIir_) ||
         !allocSets(layout3Buf_, setsUpAdd_)) {
@@ -583,62 +674,27 @@ bool VulkanEvmEngine::allocatePyramidBuffersAndDescriptors() {
         vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     };
 
+    bindBuffers(setIngest_, {&inI420Buf_, &gaussBufs_[0]});
+    bindBuffers(setPackOut_, {&reconBufs_[0], &outI420Buf_});
+
     for (int l = 0; l < L; ++l) {
         bindBuffers(setsDown_[l], {&gaussBufs_[l], &gaussBufs_[l + 1]});
         bindBuffers(setsLap_[l], {&gaussBufs_[l], &gaussBufs_[l + 1], &lapBufs_[l]});
-        bindBuffers(setsIir_[l], {&lapBufs_[l], &state1Bufs_[l], &state2Bufs_[l], &magLapBufs_[l]});
+        if (levelAlphas_[l] > 0.0f) {
+            bindBuffers(setsIir_[l], {&lapBufs_[l], &state1Bufs_[l], &state2Bufs_[l], &magLapBufs_[l]});
+        }
         const GpuBuffer* coarseRecon = (l == L - 1) ? &gaussBufs_[L] : &reconBufs_[l + 1];
-        bindBuffers(setsUpAdd_[l], {coarseRecon, &magLapBufs_[l], &reconBufs_[l]});
+        const GpuBuffer* lapTerm = (levelAlphas_[l] > 0.0f) ? &magLapBufs_[l] : &lapBufs_[l];
+        bindBuffers(setsUpAdd_[l], {coarseRecon, lapTerm, &reconBufs_[l]});
     }
 
     return true;
 }
 
-bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) {
-    if (!initialized_ || !inI420 || !outI420) return false;
-
-    const int outW = config_.outWidth;
-    const int outH = config_.outHeight;
-
-    // 1. Normalize rotation / ROI crop / target resolution & pack float4 into mapped gaussBufs_[0]
-    cv::Mat y8, uHalf8, vHalf8;
-    preproc_.preprocessI420ToPlanes(inI420, y8, uHalf8, vHalf8);
-    cv::resize(uHalf8, fullU8_, cv::Size(outW, outH), 0, 0, cv::INTER_LINEAR);
-    cv::resize(vHalf8, fullV8_, cv::Size(outW, outH), 0, 0, cv::INTER_LINEAR);
-
-    auto* mappedIn = static_cast<float*>(gaussBufs_[0].mapped);
-    constexpr float kInv255 = 1.0f / 255.0f;
-
-    cv::parallel_for_(cv::Range(0, outH), [&](const cv::Range& range) {
-        for (int r = range.start; r < range.end; ++r) {
-            const uint8_t* py = y8.ptr<uint8_t>(r);
-            const uint8_t* pu = fullU8_.ptr<uint8_t>(r);
-            const uint8_t* pv = fullV8_.ptr<uint8_t>(r);
-            float* dstRow = mappedIn + static_cast<size_t>(r) * static_cast<size_t>(outW) * 4;
-            for (int c = 0; c < outW; ++c) {
-                dstRow[4 * c + 0] = static_cast<float>(py[c]) * kInv255;
-                dstRow[4 * c + 1] = static_cast<float>(pu[c]) * kInv255;
-                dstRow[4 * c + 2] = static_cast<float>(pv[c]) * kInv255;
-                dstRow[4 * c + 3] = 0.0f;
-            }
-        }
-    });
-
-    if (!gaussBufs_[0].isCoherent) {
-        VkMappedMemoryRange flushRange{};
-        flushRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-        flushRange.memory = gaussBufs_[0].memory;
-        flushRange.offset = 0;
-        flushRange.size = VK_WHOLE_SIZE;
-        vkFlushMappedMemoryRanges(device_, 1, &flushRange);
-    }
-
-    // 2. Record single command buffer executing all pyramid + DF2T IIR + reconstruction dispatches
-    vkResetCommandBuffer(commandBuffer_, 0);
+bool VulkanEvmEngine::recordCommandBuffer(VkCommandBuffer cmd, bool firstFrame) {
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(commandBuffer_, &beginInfo) != VK_SUCCESS) {
+    if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
         return false;
     }
 
@@ -647,16 +703,36 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
     hostToGpu.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
     hostToGpu.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     vkCmdPipelineBarrier(
-        commandBuffer_,
+        cmd,
         VK_PIPELINE_STAGE_HOST_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         0, 1, &hostToGpu, 0, nullptr, 0, nullptr
     );
 
+    // Pass 0: GPU YUV I420 Ingest + Rotation/Crop/Resize + Stage-1 Denoise -> gaussBufs_[0]
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeIngest_);
+    YuvIngestPC ingestPc{
+        config_.srcWidth,
+        config_.srcHeight,
+        config_.outWidth,
+        config_.outHeight,
+        config_.rotationDegrees,
+        config_.enableCrop ? 1 : 0,
+        config_.cropLeft,
+        config_.cropTop,
+        config_.cropWidth,
+        config_.cropHeight,
+        config_.denoiseStrength
+    };
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutIngest_, 0, 1, &setIngest_, 0, nullptr);
+    vkCmdPushConstants(cmd, pipeLayoutIngest_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ingestPc), &ingestPc);
+    vkCmdDispatch(cmd, divUp(config_.outWidth, 8), divUp(config_.outHeight, 8), 1);
+    cmdComputeBarrier(cmd);
+
     const int L = config_.pyramidLevels;
 
     // Pass A: Gaussian Downsampling
-    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDown_);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDown_);
     for (int l = 0; l < L; ++l) {
         PyrDownPC pc{
             levelDims_[l].width,
@@ -664,14 +740,14 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
             levelDims_[l + 1].width,
             levelDims_[l + 1].height
         };
-        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutDown_, 0, 1, &setsDown_[l], 0, nullptr);
-        vkCmdPushConstants(commandBuffer_, pipeLayoutDown_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.dstW, 8), divUp(pc.dstH, 8), 1);
-        cmdComputeBarrier(commandBuffer_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutDown_, 0, 1, &setsDown_[l], 0, nullptr);
+        vkCmdPushConstants(cmd, pipeLayoutDown_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, divUp(pc.dstW, 8), divUp(pc.dstH, 8), 1);
+        cmdComputeBarrier(cmd);
     }
 
-    // Pass B: Laplacian Band Extraction (can run all levels before single barrier)
-    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLap_);
+    // Pass B: Laplacian Band Extraction
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLap_);
     for (int l = 0; l < L; ++l) {
         PyrLapPC pc{
             levelDims_[l].width,
@@ -679,27 +755,30 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
             levelDims_[l + 1].width,
             levelDims_[l + 1].height
         };
-        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutLap_, 0, 1, &setsLap_[l], 0, nullptr);
-        vkCmdPushConstants(commandBuffer_, pipeLayoutLap_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.fineW, 8), divUp(pc.fineH, 8), 1);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutLap_, 0, 1, &setsLap_[l], 0, nullptr);
+        vkCmdPushConstants(cmd, pipeLayoutLap_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, divUp(pc.fineW, 8), divUp(pc.fineH, 8), 1);
     }
-    cmdComputeBarrier(commandBuffer_);
+    cmdComputeBarrier(cmd);
 
-    // Pass C: GPU-Resident DF2T 2nd-Order Butterworth IIR Bandpass + Coring Denoise + Amplification
+    // Pass C: GPU-Resident DF2T 2nd-Order Butterworth IIR + Coring Denoise + Amplification
     const int denoiseStrength = config_.denoiseStrength;
     const float effChromaAtten = IirBandpassFilter::effectiveChromaAttenuation(
         config_.chromaAttenuation, denoiseStrength
     );
     const float maxDelta = IirBandpassFilter::computeMaxDelta(denoiseStrength);
 
-    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeIir_);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeIir_);
     for (int l = 0; l < L; ++l) {
         const float alphaY = levelAlphas_[l];
+        if (alphaY <= 0.0f) {
+            continue;
+        }
         const float coringY = IirBandpassFilter::computeCoringThresholdY(l, denoiseStrength);
         IirAmplifyPC pc{
             levelDims_[l].width,
             levelDims_[l].height,
-            isFirstFrame_ ? 1 : 0,
+            firstFrame ? 1 : 0,
             biquad_.b0,
             biquad_.a1,
             biquad_.a2,
@@ -709,14 +788,14 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
             coringY * 1.35f,
             maxDelta
         };
-        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutIir_, 0, 1, &setsIir_[l], 0, nullptr);
-        vkCmdPushConstants(commandBuffer_, pipeLayoutIir_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.width, 8), divUp(pc.height, 8), 1);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutIir_, 0, 1, &setsIir_[l], 0, nullptr);
+        vkCmdPushConstants(cmd, pipeLayoutIir_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, divUp(pc.width, 8), divUp(pc.height, 8), 1);
     }
-    cmdComputeBarrier(commandBuffer_);
+    cmdComputeBarrier(cmd);
 
     // Pass D: Collapse Magnified Laplacian Pyramid from L - 1 down to 0
-    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeUpAdd_);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeUpAdd_);
     for (int l = L - 1; l >= 0; --l) {
         PyrUpAddPC pc{
             levelDims_[l].width,
@@ -725,32 +804,52 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
             levelDims_[l + 1].height,
             (l == 0) ? 1 : 0
         };
-        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutUpAdd_, 0, 1, &setsUpAdd_[l], 0, nullptr);
-        vkCmdPushConstants(commandBuffer_, pipeLayoutUpAdd_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(commandBuffer_, divUp(pc.fineW, 8), divUp(pc.fineH, 8), 1);
-        cmdComputeBarrier(commandBuffer_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutUpAdd_, 0, 1, &setsUpAdd_[l], 0, nullptr);
+        vkCmdPushConstants(cmd, pipeLayoutUpAdd_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, divUp(pc.fineW, 8), divUp(pc.fineH, 8), 1);
+        cmdComputeBarrier(cmd);
     }
+
+    // Pass E: GPU Pack reconBufs_[0] -> packed I420 uint8 outI420Buf_
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipePackOut_);
+    YuvPackOutPC packPc{config_.outWidth, config_.outHeight};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayoutPackOut_, 0, 1, &setPackOut_, 0, nullptr);
+    vkCmdPushConstants(cmd, pipeLayoutPackOut_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(packPc), &packPc);
+    vkCmdDispatch(cmd, divUp(config_.outWidth / 4, 8), divUp(config_.outHeight, 8), 1);
 
     VkMemoryBarrier gpuToHost{};
     gpuToHost.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     gpuToHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     gpuToHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(
-        commandBuffer_,
+        cmd,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_HOST_BIT,
         0, 1, &gpuToHost, 0, nullptr, 0, nullptr
     );
 
-    if (vkEndCommandBuffer(commandBuffer_) != VK_SUCCESS) {
-        return false;
+    return vkEndCommandBuffer(cmd) == VK_SUCCESS;
+}
+
+bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) {
+    if (!initialized_ || !inI420 || !outI420) return false;
+
+    std::memcpy(inI420Buf_.mapped, inI420, inI420Bytes_);
+    if (!inI420Buf_.isCoherent) {
+        VkMappedMemoryRange flushRange{};
+        flushRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        flushRange.memory = inI420Buf_.memory;
+        flushRange.offset = 0;
+        flushRange.size = VK_WHOLE_SIZE;
+        vkFlushMappedMemoryRanges(device_, 1, &flushRange);
     }
 
     vkResetFences(device_, 1, &submitFence_);
+    VkCommandBuffer activeCmd = isFirstFrame_ ? cmdFirstFrame_ : cmdSteady_;
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &commandBuffer_;
+    submitInfo.pCommandBuffers = &activeCmd;
 
     if (vkQueueSubmit(computeQueue_, 1, &submitInfo, submitFence_) != VK_SUCCESS) {
         return false;
@@ -761,47 +860,16 @@ bool VulkanEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
 
     isFirstFrame_ = false;
 
-    if (!reconBufs_[0].isCoherent) {
+    if (!outI420Buf_.isCoherent) {
         VkMappedMemoryRange invRange{};
         invRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-        invRange.memory = reconBufs_[0].memory;
+        invRange.memory = outI420Buf_.memory;
         invRange.offset = 0;
         invRange.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(device_, 1, &invRange);
     }
 
-    // 3. Read back reconstructed mapped buffer -> packed planar I420
-    const auto* mappedOut = static_cast<const float*>(reconBufs_[0].mapped);
-    outY8_.create(outH, outW, CV_8UC1);
-    outUFull8_.create(outH, outW, CV_8UC1);
-    outVFull8_.create(outH, outW, CV_8UC1);
-
-    cv::parallel_for_(cv::Range(0, outH), [&](const cv::Range& range) {
-        for (int r = range.start; r < range.end; ++r) {
-            const float* srcRow = mappedOut + static_cast<size_t>(r) * static_cast<size_t>(outW) * 4;
-            uint8_t* py = outY8_.ptr<uint8_t>(r);
-            uint8_t* pu = outUFull8_.ptr<uint8_t>(r);
-            uint8_t* pv = outVFull8_.ptr<uint8_t>(r);
-            for (int c = 0; c < outW; ++c) {
-                const float yf = std::clamp(srcRow[4 * c + 0], 0.0f, 1.0f);
-                const float uf = std::clamp(srcRow[4 * c + 1], 0.0f, 1.0f);
-                const float vf = std::clamp(srcRow[4 * c + 2], 0.0f, 1.0f);
-                py[c] = static_cast<uint8_t>(yf * 255.0f + 0.5f);
-                pu[c] = static_cast<uint8_t>(uf * 255.0f + 0.5f);
-                pv[c] = static_cast<uint8_t>(vf * 255.0f + 0.5f);
-            }
-        }
-    });
-
-    cv::resize(outUFull8_, outUHalf8_, cv::Size(outW / 2, outH / 2), 0, 0, cv::INTER_AREA);
-    cv::resize(outVFull8_, outVHalf8_, cv::Size(outW / 2, outH / 2), 0, 0, cv::INTER_AREA);
-
-    const size_t outYBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH);
-    const size_t outUvBytes = static_cast<size_t>(outW / 2) * static_cast<size_t>(outH / 2);
-
-    std::memcpy(outI420, outY8_.data, outYBytes);
-    std::memcpy(outI420 + outYBytes, outUHalf8_.data, outUvBytes);
-    std::memcpy(outI420 + outYBytes + outUvBytes, outVHalf8_.data, outUvBytes);
+    std::memcpy(outI420, outI420Buf_.mapped, outI420Bytes_);
     return true;
 }
 
@@ -809,6 +877,8 @@ void VulkanEvmEngine::release() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
 
+        destroyBuffer(inI420Buf_);
+        destroyBuffer(outI420Buf_);
         for (auto& b : gaussBufs_) destroyBuffer(b);
         for (auto& b : lapBufs_) destroyBuffer(b);
         for (auto& b : state1Bufs_) destroyBuffer(b);
@@ -824,18 +894,24 @@ void VulkanEvmEngine::release() {
 
         if (descriptorPool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
         descriptorPool_ = VK_NULL_HANDLE;
+        setIngest_ = VK_NULL_HANDLE;
+        setPackOut_ = VK_NULL_HANDLE;
 
+        if (pipeIngest_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeIngest_, nullptr);
         if (pipeDown_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeDown_, nullptr);
         if (pipeLap_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeLap_, nullptr);
         if (pipeIir_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeIir_, nullptr);
         if (pipeUpAdd_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeUpAdd_, nullptr);
-        pipeDown_ = pipeLap_ = pipeIir_ = pipeUpAdd_ = VK_NULL_HANDLE;
+        if (pipePackOut_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipePackOut_, nullptr);
+        pipeIngest_ = pipeDown_ = pipeLap_ = pipeIir_ = pipeUpAdd_ = pipePackOut_ = VK_NULL_HANDLE;
 
+        if (pipeLayoutIngest_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeLayoutIngest_, nullptr);
         if (pipeLayoutDown_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeLayoutDown_, nullptr);
         if (pipeLayoutLap_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeLayoutLap_, nullptr);
         if (pipeLayoutIir_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeLayoutIir_, nullptr);
         if (pipeLayoutUpAdd_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeLayoutUpAdd_, nullptr);
-        pipeLayoutDown_ = pipeLayoutLap_ = pipeLayoutIir_ = pipeLayoutUpAdd_ = VK_NULL_HANDLE;
+        if (pipeLayoutPackOut_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, pipeLayoutPackOut_, nullptr);
+        pipeLayoutIngest_ = pipeLayoutDown_ = pipeLayoutLap_ = pipeLayoutIir_ = pipeLayoutUpAdd_ = pipeLayoutPackOut_ = VK_NULL_HANDLE;
 
         if (layout2Buf_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, layout2Buf_, nullptr);
         if (layout3Buf_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, layout3Buf_, nullptr);
@@ -847,7 +923,8 @@ void VulkanEvmEngine::release() {
 
         if (commandPool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, commandPool_, nullptr);
         commandPool_ = VK_NULL_HANDLE;
-        commandBuffer_ = VK_NULL_HANDLE;
+        cmdFirstFrame_ = VK_NULL_HANDLE;
+        cmdSteady_ = VK_NULL_HANDLE;
 
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;

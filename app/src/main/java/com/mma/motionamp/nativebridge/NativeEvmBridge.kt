@@ -14,7 +14,6 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sqrt
 import kotlin.math.tan
-import kotlin.math.tanh
 import kotlin.math.withSign
 
 /**
@@ -22,11 +21,9 @@ import kotlin.math.withSign
  */
 object NativeEvmBridge {
 
-    init {
-        runCatching {
-            System.loadLibrary("mma_evm")
-        }
-    }
+    val isNativeLoaded: Boolean = runCatching {
+        System.loadLibrary("mma_evm")
+    }.isSuccess
 
     data class BiquadCoefficientsKt(
         val b0: Float,
@@ -129,7 +126,10 @@ object NativeEvmBridge {
         val att = t * t * (3f - 2f * t)
         val excess = max(0f, mag - edge0)
         val yClean = (excess * att).withSign(y)
-        return maxDelta * tanh((gain * yClean) / maxDelta)
+        val rx = ((gain * yClean) / maxDelta).coerceIn(-3f, 3f)
+        val rx2 = rx * rx
+        val fastTanh = rx * (27f + rx2) / (27f + 9f * rx2)
+        return maxDelta * fastTanh
     }
 
     fun probeVulkanGpuName(): String {
@@ -362,6 +362,44 @@ object NativeEvmBridge {
         }
     }
 
+    fun copyImagePlanesToI420(
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int, yLimit: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int, uLimit: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int, vLimit: Int,
+        cropLeft: Int, cropTop: Int,
+        width: Int, height: Int,
+        copyWidth: Int, copyHeight: Int,
+        dstI420: ByteBuffer
+    ): Boolean {
+        if (!isNativeLoaded || !yBuf.isDirect || !uBuf.isDirect || !vBuf.isDirect || !dstI420.isDirect) {
+            return false
+        }
+        return nativeCopyImagePlanesToI420(
+            yBuf, yRowStride, yPixelStride, yLimit,
+            uBuf, uRowStride, uPixelStride, uLimit,
+            vBuf, vRowStride, vPixelStride, vLimit,
+            cropLeft, cropTop, width, height, copyWidth, copyHeight, dstI420
+        )
+    }
+
+    fun copyI420ToImagePlanes(
+        srcI420: ByteBuffer,
+        width: Int, height: Int,
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int, yLimit: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int, uLimit: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int, vLimit: Int
+    ): Boolean {
+        if (!isNativeLoaded || !srcI420.isDirect || !yBuf.isDirect || !uBuf.isDirect || !vBuf.isDirect) {
+            return false
+        }
+        return nativeCopyI420ToImagePlanes(
+            srcI420, width, height,
+            yBuf, yRowStride, yPixelStride, yLimit,
+            uBuf, uRowStride, uPixelStride, uLimit,
+            vBuf, vRowStride, vPixelStride, vLimit
+        )
+    }
+
     @JvmStatic
     private external fun nativeProbeVulkanGpuName(): String
 
@@ -422,4 +460,24 @@ object NativeEvmBridge {
         sampleRateFps: Float,
         minSearchHz: Float
     ): FloatArray
+
+    @JvmStatic
+    private external fun nativeCopyImagePlanesToI420(
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int, yLimit: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int, uLimit: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int, vLimit: Int,
+        cropLeft: Int, cropTop: Int,
+        width: Int, height: Int,
+        copyWidth: Int, copyHeight: Int,
+        dstI420: ByteBuffer
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeCopyI420ToImagePlanes(
+        srcI420: ByteBuffer,
+        width: Int, height: Int,
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int, yLimit: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int, uLimit: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int, vLimit: Int
+    ): Boolean
 }

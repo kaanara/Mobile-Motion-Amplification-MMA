@@ -7,6 +7,7 @@ import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.SystemClock
 import android.util.Log
 import com.mma.motionamp.domain.model.AlignedPixelRect
 import com.mma.motionamp.domain.model.EvmParams
@@ -16,7 +17,10 @@ import com.mma.motionamp.domain.model.RoiSelection
 import com.mma.motionamp.domain.model.VideoClipMeta
 import com.mma.motionamp.nativebridge.NativeEvmBridge
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
@@ -44,6 +48,7 @@ data class EvmProgressSnapshot(
 object MediaCodecEvmPipeline {
 
     private const val TAG = "MediaCodecEvmPipeline"
+    private const val POOL_SLOTS = 3
 
     data class TargetDimensions(
         val enableCrop: Boolean,
@@ -182,35 +187,38 @@ object MediaCodecEvmPipeline {
             ).use { nativeSession ->
                 check(nativeSession.isValid) { "Failed initializing native C++ EVM engine" }
 
-                decoder = MediaCodec.createDecoderByType(inputMime).apply {
+                val dec = MediaCodec.createDecoderByType(inputMime).apply {
                     configure(inputFormat, null, null, 0)
                     start()
                 }
+                decoder = dec
 
                 val encConfig = createVerifiedEncoder(
                     width = targetDims.outWidth,
                     height = targetDims.outHeight,
                     requestedFps = clip.detectedFps
                 )
-                encoder = encConfig.codec
+                val enc = encConfig.codec
+                encoder = enc
 
                 outputFile.parentFile?.mkdirs()
                 if (outputFile.exists()) outputFile.delete()
-                muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                val mux = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                muxer = mux
 
-                val inI420 = ByteBuffer.allocateDirect(YuvFrameConverter.i420ByteSize(decCodedW, decCodedH))
-                val outI420 = ByteBuffer.allocateDirect(
-                    YuvFrameConverter.i420ByteSize(targetDims.outWidth, targetDims.outHeight)
-                )
+                val inI420Bytes = YuvFrameConverter.i420ByteSize(decCodedW, decCodedH)
+                val outI420Bytes = YuvFrameConverter.i420ByteSize(targetDims.outWidth, targetDims.outHeight)
+                val inSlots = Array(POOL_SLOTS) { ByteBuffer.allocateDirect(inI420Bytes) }
+                val outSlots = Array(POOL_SLOTS) { ByteBuffer.allocateDirect(outI420Bytes) }
 
-                val decInfo = MediaCodec.BufferInfo()
-                val encInfo = MediaCodec.BufferInfo()
-                val timeoutUs = 10_000L
-
-                var extractorDone = false
-                var decoderDone = false
-                var encoderEosQueued = false
-                var encoderDone = false
+                val freeInCh = Channel<Int>(POOL_SLOTS)
+                val readyInCh = Channel<Int>(POOL_SLOTS)
+                val freeOutCh = Channel<Int>(POOL_SLOTS)
+                val readyOutCh = Channel<Int>(POOL_SLOTS)
+                repeat(POOL_SLOTS) { idx ->
+                    freeInCh.trySend(idx)
+                    freeOutCh.trySend(idx)
+                }
 
                 var processedFrames = 0
                 val estimatedTotal = clip.estimatedTrimmedFrames.coerceAtLeast(1)
@@ -226,179 +234,243 @@ object MediaCodecEvmPipeline {
                     )
                 )
 
-                while (!encoderDone) {
-                    coroutineContext.ensureActive()
+                coroutineScope {
+                    // Stage 1: Hardware Decoder -> packed direct I420 input slot
+                    launch(Dispatchers.Default) {
+                        val decInfo = MediaCodec.BufferInfo()
+                        var extractorDone = false
+                        var decoderDone = false
+                        try {
+                            while (!decoderDone) {
+                                coroutineContext.ensureActive()
 
-                    if (!extractorDone) {
-                        val inBufIdx = decoder!!.dequeueInputBuffer(timeoutUs)
-                        if (inBufIdx >= 0) {
-                            val inBuf = decoder!!.getInputBuffer(inBufIdx)!!
-                            val size = extractor.readSampleData(inBuf, 0)
-                            val ptsUs = extractor.sampleTime
-                            if (size < 0 || ptsUs > endUs) {
-                                decoder!!.queueInputBuffer(
-                                    inBufIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                extractorDone = true
-                            } else {
-                                decoder!!.queueInputBuffer(inBufIdx, 0, size, ptsUs, 0)
-                                extractor.advance()
-                            }
-                        }
-                    }
-
-                    if (!decoderDone) {
-                        val decOutIdx = decoder!!.dequeueOutputBuffer(decInfo, timeoutUs)
-                        when {
-                            decOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                val fmt = decoder!!.outputFormat
-                                if (fmt.containsKey(MediaFormat.KEY_STRIDE)) {
-                                    decStride = fmt.getInteger(MediaFormat.KEY_STRIDE).coerceAtLeast(decCodedW)
-                                }
-                                if (fmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
-                                    decSliceH = fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(decCodedH)
-                                }
-                                if (fmt.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
-                                    decColorFmt = fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT)
-                                }
-                            }
-
-                            decOutIdx >= 0 -> {
-                                val isDecEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                                val withinTrim = decInfo.size > 0 &&
-                                    decInfo.presentationTimeUs >= startUs &&
-                                    decInfo.presentationTimeUs <= endUs
-
-                                if (withinTrim) {
-                                    val decodedImg = decoder!!.getOutputImage(decOutIdx)
-                                    val haveFrame = if (decodedImg != null) {
-                                        try {
-                                            YuvFrameConverter.imageToPackedI420(
-                                                image = decodedImg,
-                                                width = decCodedW,
-                                                height = decCodedH,
-                                                dstI420 = inI420
-                                            )
-                                        } finally {
-                                            decodedImg.close()
-                                        }
-                                        true
-                                    } else {
-                                        val rawBuf = decoder!!.getOutputBuffer(decOutIdx)
-                                        if (rawBuf != null) {
-                                            YuvFrameConverter.rawYuvBufferToPackedI420(
-                                                srcBuffer = rawBuf,
-                                                width = decCodedW,
-                                                height = decCodedH,
-                                                stride = decStride,
-                                                sliceHeight = decSliceH,
-                                                colorFormat = decColorFmt,
-                                                dstI420 = inI420
-                                            )
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    decoder!!.releaseOutputBuffer(decOutIdx, false)
-
-                                    if (haveFrame) {
-                                        val ok = nativeSession.processFrameI420(inI420, outI420)
-                                        check(ok) { "Native EVM frame processing failed at frame $processedFrames" }
-
-                                        val outPtsUs = processedFrames.toLong() * frameIntervalUs
-                                        queueFrameToEncoder(
-                                            encConfig = encConfig,
-                                            outI420 = outI420,
-                                            width = targetDims.outWidth,
-                                            height = targetDims.outHeight,
-                                            ptsUs = outPtsUs,
-                                            encInfo = encInfo,
-                                            onDrain = { buf, info ->
-                                                if (muxerStarted) {
-                                                    muxer!!.writeSampleData(muxerTrackIndex, buf, info)
-                                                }
-                                            },
-                                            onFormatChanged = { newFmt ->
-                                                if (!muxerStarted) {
-                                                    muxerTrackIndex = muxer!!.addTrack(newFmt)
-                                                    muxer!!.start()
-                                                    muxerStarted = true
-                                                }
-                                            }
+                                while (!extractorDone) {
+                                    val inBufIdx = dec.dequeueInputBuffer(0L)
+                                    if (inBufIdx < 0) break
+                                    val inBuf = dec.getInputBuffer(inBufIdx)!!
+                                    val size = extractor.readSampleData(inBuf, 0)
+                                    val ptsUs = extractor.sampleTime
+                                    if (size < 0 || ptsUs > endUs) {
+                                        dec.queueInputBuffer(
+                                            inBufIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                         )
+                                        extractorDone = true
+                                    } else {
+                                        dec.queueInputBuffer(inBufIdx, 0, size, ptsUs, 0)
+                                        extractor.advance()
+                                    }
+                                }
 
-                                        processedFrames++
-                                        val elapsedSec = ((System.currentTimeMillis() - startWallMs) / 1000f)
-                                            .coerceAtLeast(0.05f)
-                                        val pct = ((processedFrames.toFloat() / estimatedTotal.toFloat()) * 99f)
-                                            .roundToInt()
-                                            .coerceIn(1, 99)
-
-                                        if (processedFrames == 1 || processedFrames % 4 == 0) {
-                                            onProgress(
-                                                EvmProgressSnapshot(
-                                                    percent = pct,
-                                                    processedFrames = processedFrames,
-                                                    estimatedTotalFrames = max(estimatedTotal, processedFrames),
-                                                    throughputFps = processedFrames / elapsedSec,
-                                                    activeBackend = nativeSession.backendName
-                                                )
-                                            )
+                                val decOutIdx = dec.dequeueOutputBuffer(decInfo, 2_000L)
+                                when {
+                                    decOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                        val fmt = dec.outputFormat
+                                        if (fmt.containsKey(MediaFormat.KEY_STRIDE)) {
+                                            decStride = fmt.getInteger(MediaFormat.KEY_STRIDE).coerceAtLeast(decCodedW)
+                                        }
+                                        if (fmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
+                                            decSliceH = fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(decCodedH)
+                                        }
+                                        if (fmt.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
+                                            decColorFmt = fmt.getInteger(MediaFormat.KEY_COLOR_FORMAT)
                                         }
                                     }
-                                } else {
-                                    decoder!!.releaseOutputBuffer(decOutIdx, false)
-                                }
 
-                                if (isDecEos || decInfo.presentationTimeUs > endUs) {
-                                    decoderDone = true
+                                    decOutIdx >= 0 -> {
+                                        val isDecEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                        val withinTrim = decInfo.size > 0 &&
+                                            decInfo.presentationTimeUs >= startUs &&
+                                            decInfo.presentationTimeUs <= endUs
+
+                                        if (withinTrim) {
+                                            val inSlot = freeInCh.receive()
+                                            var haveFrame = false
+                                            try {
+                                                val decodedImg = dec.getOutputImage(decOutIdx)
+                                                if (decodedImg != null) {
+                                                    try {
+                                                        YuvFrameConverter.imageToPackedI420(
+                                                            image = decodedImg,
+                                                            width = decCodedW,
+                                                            height = decCodedH,
+                                                            dstI420 = inSlots[inSlot]
+                                                        )
+                                                    } finally {
+                                                        decodedImg.close()
+                                                    }
+                                                    haveFrame = true
+                                                } else {
+                                                    val rawBuf = dec.getOutputBuffer(decOutIdx)
+                                                    if (rawBuf != null) {
+                                                        YuvFrameConverter.rawYuvBufferToPackedI420(
+                                                            srcBuffer = rawBuf,
+                                                            width = decCodedW,
+                                                            height = decCodedH,
+                                                            stride = decStride,
+                                                            sliceHeight = decSliceH,
+                                                            colorFormat = decColorFmt,
+                                                            dstI420 = inSlots[inSlot]
+                                                        )
+                                                        haveFrame = true
+                                                    }
+                                                }
+                                            } finally {
+                                                dec.releaseOutputBuffer(decOutIdx, false)
+                                            }
+
+                                            if (haveFrame) {
+                                                readyInCh.send(inSlot)
+                                            } else {
+                                                freeInCh.trySend(inSlot)
+                                            }
+                                        } else {
+                                            dec.releaseOutputBuffer(decOutIdx, false)
+                                        }
+
+                                        if (isDecEos || decInfo.presentationTimeUs > endUs) {
+                                            decoderDone = true
+                                        }
+                                    }
                                 }
                             }
+                        } finally {
+                            readyInCh.close()
                         }
                     }
 
-                    if (decoderDone && !encoderEosQueued) {
-                        val encInIdx = encoder!!.dequeueInputBuffer(timeoutUs)
-                        if (encInIdx >= 0) {
-                            encoder!!.queueInputBuffer(
-                                encInIdx,
-                                0,
-                                0,
-                                processedFrames.toLong() * frameIntervalUs,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                            )
-                            encoderEosQueued = true
+                    // Stage 2: Native C++20 / Vulkan EVM Engine
+                    launch(Dispatchers.Default) {
+                        var lastReportMs = 0L
+                        try {
+                            for (inSlot in readyInCh) {
+                                coroutineContext.ensureActive()
+                                val outSlot = freeOutCh.receive()
+                                val ok = try {
+                                    nativeSession.processFrameI420(inSlots[inSlot], outSlots[outSlot])
+                                } finally {
+                                    freeInCh.trySend(inSlot)
+                                }
+                                if (!ok) {
+                                    freeOutCh.trySend(outSlot)
+                                    error("Native EVM frame processing failed at frame $processedFrames")
+                                }
+                                readyOutCh.send(outSlot)
+
+                                processedFrames++
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (processedFrames == 1 || (nowMs - lastReportMs) >= 100L) {
+                                    lastReportMs = nowMs
+                                    val elapsedSec = ((System.currentTimeMillis() - startWallMs) / 1000f)
+                                        .coerceAtLeast(0.05f)
+                                    val pct = ((processedFrames.toFloat() / estimatedTotal.toFloat()) * 99f)
+                                        .roundToInt()
+                                        .coerceIn(1, 99)
+                                    onProgress(
+                                        EvmProgressSnapshot(
+                                            percent = pct,
+                                            processedFrames = processedFrames,
+                                            estimatedTotalFrames = max(estimatedTotal, processedFrames),
+                                            throughputFps = processedFrames / elapsedSec,
+                                            activeBackend = nativeSession.backendName
+                                        )
+                                    )
+                                }
+                            }
+                        } finally {
+                            readyOutCh.close()
                         }
                     }
 
-                    var draining = true
-                    while (draining && !encoderDone) {
-                        val encOutIdx = encoder!!.dequeueOutputBuffer(encInfo, if (encoderEosQueued) timeoutUs else 0L)
-                        when {
-                            encOutIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> draining = false
-                            encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                if (!muxerStarted) {
-                                    muxerTrackIndex = muxer!!.addTrack(encoder!!.outputFormat)
-                                    muxer!!.start()
-                                    muxerStarted = true
+                    // Stage 3: Hardware Encoder + MediaMuxer
+                    launch(Dispatchers.Default) {
+                        val encInfo = MediaCodec.BufferInfo()
+                        var encodedCount = 0
+                        var encoderDone = false
+
+                        val drainEncoderNonBlocking: (Long) -> Unit = { waitUs ->
+                            var draining = true
+                            while (draining && !encoderDone) {
+                                val encOutIdx = enc.dequeueOutputBuffer(encInfo, waitUs)
+                                when {
+                                    encOutIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> draining = false
+                                    encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                        if (!muxerStarted) {
+                                            muxerTrackIndex = mux.addTrack(enc.outputFormat)
+                                            mux.start()
+                                            muxerStarted = true
+                                        }
+                                    }
+                                    encOutIdx >= 0 -> {
+                                        val outBuf = enc.getOutputBuffer(encOutIdx)
+                                        val isConfig = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                        if (!isConfig && encInfo.size > 0 && outBuf != null && muxerStarted) {
+                                            outBuf.position(encInfo.offset)
+                                            outBuf.limit(encInfo.offset + encInfo.size)
+                                            mux.writeSampleData(muxerTrackIndex, outBuf, encInfo)
+                                        }
+                                        val isEncEos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                        enc.releaseOutputBuffer(encOutIdx, false)
+                                        if (isEncEos) {
+                                            encoderDone = true
+                                        }
+                                    }
+                                    else -> draining = false
                                 }
                             }
-                            encOutIdx >= 0 -> {
-                                val outBuf = encoder!!.getOutputBuffer(encOutIdx)
-                                val isCodecConfig = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                if (!isCodecConfig && encInfo.size > 0 && outBuf != null && muxerStarted) {
-                                    outBuf.position(encInfo.offset)
-                                    outBuf.limit(encInfo.offset + encInfo.size)
-                                    muxer!!.writeSampleData(muxerTrackIndex, outBuf, encInfo)
-                                }
-                                val isEncEos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                                encoder!!.releaseOutputBuffer(encOutIdx, false)
-                                if (isEncEos) {
-                                    encoderDone = true
-                                }
+                        }
+
+                        for (outSlot in readyOutCh) {
+                            coroutineContext.ensureActive()
+                            try {
+                                val ptsUs = encodedCount.toLong() * frameIntervalUs
+                                queueFrameToEncoder(
+                                    encConfig = encConfig,
+                                    outI420 = outSlots[outSlot],
+                                    width = targetDims.outWidth,
+                                    height = targetDims.outHeight,
+                                    ptsUs = ptsUs,
+                                    encInfo = encInfo,
+                                    onDrain = { buf, info ->
+                                        if (muxerStarted) {
+                                            mux.writeSampleData(muxerTrackIndex, buf, info)
+                                        }
+                                    },
+                                    onFormatChanged = { newFmt ->
+                                        if (!muxerStarted) {
+                                            muxerTrackIndex = mux.addTrack(newFmt)
+                                            mux.start()
+                                            muxerStarted = true
+                                        }
+                                    }
+                                )
+                                encodedCount++
+                            } finally {
+                                freeOutCh.trySend(outSlot)
                             }
-                            else -> draining = false
+                            drainEncoderNonBlocking(0L)
+                        }
+
+                        var eosQueued = false
+                        while (!eosQueued) {
+                            coroutineContext.ensureActive()
+                            val encInIdx = enc.dequeueInputBuffer(5_000L)
+                            if (encInIdx >= 0) {
+                                enc.queueInputBuffer(
+                                    encInIdx,
+                                    0,
+                                    0,
+                                    encodedCount.toLong() * frameIntervalUs,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                eosQueued = true
+                            } else {
+                                drainEncoderNonBlocking(2_000L)
+                            }
+                        }
+
+                        while (!encoderDone) {
+                            coroutineContext.ensureActive()
+                            drainEncoderNonBlocking(5_000L)
                         }
                     }
                 }

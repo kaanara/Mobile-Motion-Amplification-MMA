@@ -102,6 +102,9 @@ bool OpenCvEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
 
     for (int l = 0; l < L; ++l) {
         const float alphaY = levelAlphas_[l];
+        if (alphaY <= 0.0f) {
+            continue;
+        }
         const float alphaChroma = alphaY * effChromaAtten;
         const float coringY = IirBandpassFilter::computeCoringThresholdY(l, denoiseStrength);
         const float coringChroma = coringY * 1.35f;
@@ -112,7 +115,7 @@ bool OpenCvEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
         cv::Mat& magOut = magLapPyr_[l];
 
         const int rows = lap.rows;
-        const int cols = lap.cols;
+        const int rowFloats = lap.cols * 3;
 
         cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& range) {
             for (int r = range.start; r < range.end; ++r) {
@@ -121,30 +124,49 @@ bool OpenCvEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
                 float* ps2 = s2Mat.ptr<float>(r);
                 float* pout = magOut.ptr<float>(r);
 
-                for (int c = 0; c < cols; ++c) {
-                    const int base = 3 * c;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float x = px[base + ch];
-                        float s1;
-                        float s2;
-                        if (firstFrame) {
-                            s1 = -b0 * x;
-                            s2 = -b0 * x;
-                        } else {
-                            s1 = ps1[base + ch];
-                            s2 = ps2[base + ch];
-                        }
+                if (firstFrame) {
+                    for (int i = 0; i < rowFloats; i += 3) {
+                        const float x0 = px[i + 0];
+                        const float x1 = px[i + 1];
+                        const float x2 = px[i + 2];
+                        // Steady-state init: s1 = s2 = -b0*x => y = 0 on frame 0
+                        ps1[i + 0] = -b0 * x0;
+                        ps2[i + 0] = -b0 * x0;
+                        pout[i + 0] = x0;
 
-                        const float y = b0 * x + s1;
-                        ps1[base + ch] = s2 - a1 * y;
-                        ps2[base + ch] = (-b0 * x) - a2 * y;
+                        ps1[i + 1] = -b0 * x1;
+                        ps2[i + 1] = -b0 * x1;
+                        pout[i + 1] = x1;
 
-                        const float gain = (ch == 0) ? alphaY : alphaChroma;
-                        const float tau = (ch == 0) ? coringY : coringChroma;
-                        const float delta = IirBandpassFilter::applyTemporalCoringAndSoftClip(
-                            y, gain, tau, maxDelta
+                        ps1[i + 2] = -b0 * x2;
+                        ps2[i + 2] = -b0 * x2;
+                        pout[i + 2] = x2;
+                    }
+                } else {
+                    for (int i = 0; i < rowFloats; i += 3) {
+                        const float x0 = px[i + 0];
+                        const float y0 = b0 * x0 + ps1[i + 0];
+                        ps1[i + 0] = ps2[i + 0] - a1 * y0;
+                        ps2[i + 0] = (-b0 * x0) - a2 * y0;
+                        pout[i + 0] = x0 + IirBandpassFilter::applyTemporalCoringAndSoftClip(
+                            y0, alphaY, coringY, maxDelta
                         );
-                        pout[base + ch] = x + delta;
+
+                        const float x1 = px[i + 1];
+                        const float y1 = b0 * x1 + ps1[i + 1];
+                        ps1[i + 1] = ps2[i + 1] - a1 * y1;
+                        ps2[i + 1] = (-b0 * x1) - a2 * y1;
+                        pout[i + 1] = x1 + IirBandpassFilter::applyTemporalCoringAndSoftClip(
+                            y1, alphaChroma, coringChroma, maxDelta
+                        );
+
+                        const float x2 = px[i + 2];
+                        const float y2 = b0 * x2 + ps1[i + 2];
+                        ps1[i + 2] = ps2[i + 2] - a1 * y2;
+                        ps2[i + 2] = (-b0 * x2) - a2 * y2;
+                        pout[i + 2] = x2 + IirBandpassFilter::applyTemporalCoringAndSoftClip(
+                            y2, alphaChroma, coringChroma, maxDelta
+                        );
                     }
                 }
             }
@@ -157,7 +179,8 @@ bool OpenCvEvmEngine::processFrameI420(const uint8_t* inI420, uint8_t* outI420) 
     reconCur_ = gaussPyr_[L];
     for (int l = L - 1; l >= 0; --l) {
         cv::pyrUp(reconCur_, upScratch_[l], magLapPyr_[l].size());
-        cv::add(upScratch_[l], magLapPyr_[l], magLapPyr_[l]);
+        const cv::Mat& lapTerm = (levelAlphas_[l] <= 0.0f) ? lapPyr_[l] : magLapPyr_[l];
+        cv::add(upScratch_[l], lapTerm, magLapPyr_[l]);
         reconCur_ = magLapPyr_[l];
     }
 

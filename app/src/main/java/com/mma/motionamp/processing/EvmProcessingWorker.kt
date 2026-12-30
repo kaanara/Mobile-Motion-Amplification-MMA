@@ -179,6 +179,8 @@ class EvmProcessingWorker(
         )
 
         return try {
+            var lastProgressEmitMs = 0L
+            var lastForegroundEmitMs = 0L
             val result = MediaCodecEvmPipeline.processClip(
                 context = applicationContext,
                 clip = clip,
@@ -186,22 +188,30 @@ class EvmProcessingWorker(
                 roi = roi,
                 outputFile = outputFile,
                 onProgress = { snap ->
-                    setProgress(
-                        workDataOf(
-                            KEY_PROGRESS_PCT to snap.percent,
-                            KEY_PROCESSED_FRAMES to snap.processedFrames,
-                            KEY_TOTAL_FRAMES to snap.estimatedTotalFrames,
-                            KEY_THROUGHPUT_FPS to snap.throughputFps,
-                            KEY_ACTIVE_BACKEND to snap.activeBackend
-                        )
-                    )
-                    runCatching {
-                        setForeground(
-                            createForegroundInfo(
-                                percent = snap.percent,
-                                subtitle = "${snap.percent}% • ${snap.processedFrames}/${snap.estimatedTotalFrames} frames • ${snap.activeBackend}"
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val isBoundary = snap.percent <= 0 || snap.percent >= 100
+                    if (isBoundary || (nowMs - lastProgressEmitMs) >= 120L) {
+                        lastProgressEmitMs = nowMs
+                        setProgress(
+                            workDataOf(
+                                KEY_PROGRESS_PCT to snap.percent,
+                                KEY_PROCESSED_FRAMES to snap.processedFrames,
+                                KEY_TOTAL_FRAMES to snap.estimatedTotalFrames,
+                                KEY_THROUGHPUT_FPS to snap.throughputFps,
+                                KEY_ACTIVE_BACKEND to snap.activeBackend
                             )
                         )
+                    }
+                    if (isBoundary || (nowMs - lastForegroundEmitMs) >= 500L) {
+                        lastForegroundEmitMs = nowMs
+                        runCatching {
+                            setForeground(
+                                createForegroundInfo(
+                                    percent = snap.percent,
+                                    subtitle = "${snap.percent}% • ${snap.processedFrames}/${snap.estimatedTotalFrames} frames • ${snap.activeBackend}"
+                                )
+                            )
+                        }
                     }
                 }
             )
@@ -228,10 +238,11 @@ class EvmProcessingWorker(
         }
     }
 
-    private fun createForegroundInfo(percent: Int, subtitle: String): ForegroundInfo {
-        val cancelIntent = WorkManager.getInstance(applicationContext)
-            .createCancelPendingIntent(id)
+    private val cachedCancelIntent by lazy(LazyThreadSafetyMode.NONE) {
+        WorkManager.getInstance(applicationContext).createCancelPendingIntent(id)
+    }
 
+    private fun createForegroundInfo(percent: Int, subtitle: String): ForegroundInfo {
         val notification: Notification = NotificationCompat.Builder(
             applicationContext,
             MmaApplication.EVM_CHANNEL_ID
@@ -242,7 +253,7 @@ class EvmProcessingWorker(
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, percent.coerceIn(0, 100), percent == 0)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cachedCancelIntent)
             .build()
 
         return when {

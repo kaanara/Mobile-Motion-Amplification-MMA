@@ -1,9 +1,7 @@
 #pragma once
 
 #include "EvmTypes.h"
-#include "I420FramePreprocessor.h"
 #include "IirBandpassFilter.h"
-#include <opencv2/core.hpp>
 #include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -14,11 +12,10 @@ namespace mma {
  * Headless portable Vulkan 1.0+ Compute Shader EVM Engine for mobile GPUs
  * (Adreno, Mali, Immortalis, Xclipse, PowerVR, etc.).
  *
- * - Uses 8x8 (64-thread) workgroups for broad GPU compatibility and 2D cache locality.
- * - Skips CPU software Vulkan implementations (e.g., SwiftShader) and validates device
- *   limits plus DEVICE_LOCAL memory budget before allocation.
- * - Supports both coherent and non-coherent HOST_VISIBLE memory safely.
- * - Uses lightweight I420FramePreprocessor with zero duplicate CPU pyramid RAM.
+ * - Runs packed I420 ingest, rotation/crop/scaling, and Stage-1 spatial denoising directly on GPU.
+ * - Executes 8x8 workgroup Gaussian/Laplacian pyramids, DF2T IIR bandpass, and pyramid collapse
+ *   using pre-recorded command buffers on DEVICE_LOCAL storage buffers.
+ * - Packs output I420 on GPU into a HOST_CACHED readback buffer (~6.2 MB vs 66.4 MB host traffic).
  */
 class VulkanEvmEngine {
 public:
@@ -49,26 +46,30 @@ private:
         int height = 0;
     };
 
-    bool createBuffer(VkDeviceSize sizeBytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, GpuBuffer& out);
+    bool createBuffer(
+        VkDeviceSize sizeBytes,
+        VkBufferUsageFlags usage,
+        VkMemoryPropertyFlags props,
+        bool preferCached,
+        GpuBuffer& out
+    );
     void destroyBuffer(GpuBuffer& buf);
     uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties, bool* found) const;
     bool createShaderModule(const uint32_t* code, size_t sizeBytes, VkShaderModule& outModule);
     bool buildPipelines();
     bool allocatePyramidBuffersAndDescriptors();
+    bool recordCommandBuffer(VkCommandBuffer cmd, bool firstFrame);
 
     EvmConfig config_{};
     BiquadCoefficients biquad_{};
     std::vector<float> levelAlphas_{};
     std::vector<LevelDims> levelDims_{};
+    size_t inI420Bytes_ = 0;
+    size_t outI420Bytes_ = 0;
     bool isFirstFrame_ = true;
     bool initialized_ = false;
     std::string deviceName_ = "Unavailable";
     VkDeviceSize nonCoherentAtomSize_ = 64;
-
-    // Lightweight rotation/crop/resize helper (zero pyramid allocations)
-    I420FramePreprocessor preproc_{};
-    cv::Mat fullU8_, fullV8_;
-    cv::Mat outY8_, outUFull8_, outVFull8_, outUHalf8_, outVHalf8_;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
@@ -77,29 +78,38 @@ private:
     uint32_t computeQueueFamilyIdx_ = 0;
 
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
-    VkCommandBuffer commandBuffer_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmdFirstFrame_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmdSteady_ = VK_NULL_HANDLE;
     VkFence submitFence_ = VK_NULL_HANDLE;
 
-    VkDescriptorSetLayout layout2Buf_ = VK_NULL_HANDLE; // pyr_down
+    VkDescriptorSetLayout layout2Buf_ = VK_NULL_HANDLE; // yuv_ingest, pyr_down, yuv_pack_out
     VkDescriptorSetLayout layout3Buf_ = VK_NULL_HANDLE; // pyr_laplacian & pyr_up_add
     VkDescriptorSetLayout layout4Buf_ = VK_NULL_HANDLE; // iir_amplify
 
+    VkPipelineLayout pipeLayoutIngest_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayoutDown_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayoutLap_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayoutIir_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayoutUpAdd_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipeLayoutPackOut_ = VK_NULL_HANDLE;
 
+    VkPipeline pipeIngest_ = VK_NULL_HANDLE;
     VkPipeline pipeDown_ = VK_NULL_HANDLE;
     VkPipeline pipeLap_ = VK_NULL_HANDLE;
     VkPipeline pipeIir_ = VK_NULL_HANDLE;
     VkPipeline pipeUpAdd_ = VK_NULL_HANDLE;
+    VkPipeline pipePackOut_ = VK_NULL_HANDLE;
 
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet setIngest_ = VK_NULL_HANDLE;
+    VkDescriptorSet setPackOut_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> setsDown_;
     std::vector<VkDescriptorSet> setsLap_;
     std::vector<VkDescriptorSet> setsIir_;
     std::vector<VkDescriptorSet> setsUpAdd_;
 
+    GpuBuffer inI420Buf_{};
+    GpuBuffer outI420Buf_{};
     std::vector<GpuBuffer> gaussBufs_;
     std::vector<GpuBuffer> lapBufs_;
     std::vector<GpuBuffer> state1Bufs_;

@@ -7,10 +7,13 @@ import com.mma.motionamp.domain.model.RoiMode
 import com.mma.motionamp.domain.model.RoiSelection
 import com.mma.motionamp.processing.MediaCodecEvmPipeline
 import com.mma.motionamp.processing.RoiSignalExtractor
+import com.mma.motionamp.processing.YuvFrameConverter
+import com.mma.motionamp.ui.analyze.computeFittedViewportSize
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 
 class RoiCoordinateMapperTest {
 
@@ -80,5 +83,89 @@ class RoiCoordinateMapperTest {
         assertFalse(csv.contains("S25"))
         assertTrue(csv.contains("frequency_hz,normalized_magnitude,magnitude_db"))
         assertTrue(csv.contains("60.0000,1.000000,0.000"))
+    }
+
+    @Test
+    fun `fitted viewport shows full frame without clipping across portrait, square, and landscape videos`() {
+        val cases = listOf(
+            // maxW, maxH, vidW, vidH
+            listOf(360f, 420f, 1080, 1920),   // 9:16 portrait in compact container
+            listOf(360f, 580f, 1080, 2340),   // tall phone portrait in expanded container
+            listOf(360f, 420f, 1080, 1080),   // square 1:1
+            listOf(360f, 420f, 1920, 1080),   // 16:9 landscape
+            listOf(800f, 420f, 3840, 2160)    // 4K landscape on tablet width
+        )
+        cases.forEach { entry ->
+            val maxW = entry[0] as Float
+            val maxH = entry[1] as Float
+            val vidW = entry[2] as Int
+            val vidH = entry[3] as Int
+
+            val (w, h) = computeFittedViewportSize(maxW, maxH, vidW, vidH)
+            assertTrue("Fitted width $w exceeded $maxW", w <= maxW + 1e-3f)
+            assertTrue("Fitted height $h exceeded $maxH", h <= maxH + 1e-3f)
+            val expectedAspect = vidW.toFloat() / vidH.toFloat()
+            assertEquals("Aspect mismatch for ${vidW}x${vidH}", expectedAspect, w / h, 1e-3f)
+        }
+    }
+
+    @Test
+    fun `yuv raw nv12 buffer roundtrips accurately to packed i420 and back`() {
+        val w = 16
+        val h = 12
+        val stride = 24
+        val sliceH = 16
+        val nv12Cap = stride * sliceH + stride * (sliceH / 2)
+        val rawNv12 = ByteBuffer.allocate(nv12Cap)
+
+        for (r in 0 until h) {
+            for (c in 0 until w) {
+                rawNv12.put(r * stride + c, ((r * 13 + c * 7) and 0xFF).toByte())
+            }
+        }
+        val uvBase = stride * sliceH
+        for (r in 0 until h / 2) {
+            for (c in 0 until w / 2) {
+                val uVal = (40 + r * 9 + c * 5) and 0xFF
+                val vVal = (180 + r * 3 - c * 4) and 0xFF
+                rawNv12.put(uvBase + r * stride + c * 2, uVal.toByte())
+                rawNv12.put(uvBase + r * stride + c * 2 + 1, vVal.toByte())
+            }
+        }
+
+        val i420 = ByteBuffer.allocate(YuvFrameConverter.i420ByteSize(w, h))
+        YuvFrameConverter.rawYuvBufferToPackedI420(
+            srcBuffer = rawNv12,
+            width = w,
+            height = h,
+            stride = stride,
+            sliceHeight = sliceH,
+            colorFormat = 21, // COLOR_FormatYUV420SemiPlanar
+            dstI420 = i420
+        )
+
+        val encBuf = ByteBuffer.allocate(nv12Cap)
+        YuvFrameConverter.packedI420ToEncoderBuffer(
+            srcI420 = i420,
+            width = w,
+            height = h,
+            stride = stride,
+            sliceHeight = sliceH,
+            colorFormat = 21,
+            dstBuffer = encBuf
+        )
+
+        for (r in 0 until h) {
+            for (c in 0 until w) {
+                val idx = r * stride + c
+                assertEquals(rawNv12.get(idx), encBuf.get(idx))
+            }
+        }
+        for (r in 0 until h / 2) {
+            for (c in 0 until w) {
+                val idx = uvBase + r * stride + c
+                assertEquals(rawNv12.get(idx), encBuf.get(idx))
+            }
+        }
     }
 }

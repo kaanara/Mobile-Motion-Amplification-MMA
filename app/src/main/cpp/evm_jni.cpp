@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <android/log.h>
 #include <vulkan/vulkan.h>
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +17,107 @@
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
+
+void copyPlaneCroppedToLinear(
+    const uint8_t* srcBase,
+    int srcLimit,
+    int rowStride,
+    int pixelStride,
+    int srcX,
+    int srcY,
+    int planeW,
+    int planeH,
+    int copyW,
+    int copyH,
+    uint8_t* dst
+) {
+    if (pixelStride == 1 && srcX == 0 && srcY == 0 &&
+        rowStride == planeW && copyW == planeW && copyH == planeH &&
+        srcLimit >= planeW * planeH) {
+        std::memcpy(dst, srcBase, static_cast<size_t>(planeW) * static_cast<size_t>(planeH));
+        return;
+    }
+
+    const int safeCopyH = std::min(copyH, planeH);
+    const int safeCopyW = std::min(copyW, planeW);
+
+    for (int row = 0; row < safeCopyH; ++row) {
+        uint8_t* dstRow = dst + static_cast<size_t>(row) * static_cast<size_t>(planeW);
+        const int rowStart = (srcY + row) * rowStride + srcX * pixelStride;
+        if (rowStart < 0 || rowStart >= srcLimit) {
+            std::memset(dstRow, 0, static_cast<size_t>(planeW));
+            continue;
+        }
+
+        if (pixelStride == 1) {
+            const int avail = std::min(safeCopyW, srcLimit - rowStart);
+            std::memcpy(dstRow, srcBase + rowStart, static_cast<size_t>(avail));
+            if (avail < planeW) {
+                std::memset(dstRow + avail, 0, static_cast<size_t>(planeW - avail));
+            }
+        } else if (pixelStride == 2) {
+            const int maxIdxW = (srcLimit - 1 - rowStart) / 2 + 1;
+            const int avail = std::clamp(maxIdxW, 0, safeCopyW);
+            const uint8_t* srcRow = srcBase + rowStart;
+            for (int c = 0; c < avail; ++c) {
+                dstRow[c] = srcRow[c * 2];
+            }
+            if (avail < planeW) {
+                std::memset(dstRow + avail, 0, static_cast<size_t>(planeW - avail));
+            }
+        } else {
+            for (int c = 0; c < safeCopyW; ++c) {
+                const int idx = rowStart + c * pixelStride;
+                dstRow[c] = (idx < srcLimit) ? srcBase[idx] : 0;
+            }
+            if (safeCopyW < planeW) {
+                std::memset(dstRow + safeCopyW, 0, static_cast<size_t>(planeW - safeCopyW));
+            }
+        }
+    }
+
+    for (int row = safeCopyH; row < planeH; ++row) {
+        std::memset(dst + static_cast<size_t>(row) * static_cast<size_t>(planeW), 0, static_cast<size_t>(planeW));
+    }
+}
+
+void copyLinearToPlane(
+    const uint8_t* src,
+    int planeW,
+    int planeH,
+    uint8_t* dstBase,
+    int dstLimit,
+    int rowStride,
+    int pixelStride
+) {
+    if (pixelStride == 1 && rowStride == planeW && dstLimit >= planeW * planeH) {
+        std::memcpy(dstBase, src, static_cast<size_t>(planeW) * static_cast<size_t>(planeH));
+        return;
+    }
+
+    for (int row = 0; row < planeH; ++row) {
+        const uint8_t* srcRow = src + static_cast<size_t>(row) * static_cast<size_t>(planeW);
+        const int dstRowBase = row * rowStride;
+        if (dstRowBase >= dstLimit) break;
+
+        if (pixelStride == 1) {
+            const int avail = std::min(planeW, dstLimit - dstRowBase);
+            std::memcpy(dstBase + dstRowBase, srcRow, static_cast<size_t>(avail));
+        } else if (pixelStride == 2) {
+            const int maxW = (dstLimit - 1 - dstRowBase) / 2 + 1;
+            const int avail = std::clamp(maxW, 0, planeW);
+            uint8_t* dstRow = dstBase + dstRowBase;
+            for (int c = 0; c < avail; ++c) {
+                dstRow[c * 2] = srcRow[c];
+            }
+        } else {
+            for (int c = 0; c < planeW; ++c) {
+                const int idx = dstRowBase + c * pixelStride;
+                if (idx < dstLimit) dstBase[idx] = srcRow[c];
+            }
+        }
+    }
+}
 
 inline const char* cpuBackendLabel() {
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -362,6 +465,120 @@ Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeAnalyzeVibrationHeatma
         env->SetFloatArrayRegion(result, 0, static_cast<jsize>(packed.size()), packed.data());
     }
     return result;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeCopyImagePlanesToI420(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobject yBuf, jint yRowStride, jint yPixelStride, jint yLimit,
+    jobject uBuf, jint uRowStride, jint uPixelStride, jint uLimit,
+    jobject vBuf, jint vRowStride, jint vPixelStride, jint vLimit,
+    jint cropLeft, jint cropTop,
+    jint width, jint height,
+    jint copyWidth, jint copyHeight,
+    jobject dstI420Buf
+) {
+    if (!yBuf || !uBuf || !vBuf || !dstI420Buf || width <= 0 || height <= 0) {
+        return JNI_FALSE;
+    }
+    auto* yPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yBuf));
+    auto* uPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(uBuf));
+    auto* vPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(vBuf));
+    auto* dstPtr = static_cast<uint8_t*>(env->GetDirectBufferAddress(dstI420Buf));
+    if (!yPtr || !uPtr || !vPtr || !dstPtr) {
+        return JNI_FALSE;
+    }
+
+    const size_t ySize = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const int uvW = width / 2;
+    const int uvH = height / 2;
+    const size_t uvSize = static_cast<size_t>(uvW) * static_cast<size_t>(uvH);
+    const jlong dstCap = env->GetDirectBufferCapacity(dstI420Buf);
+    if (dstCap < static_cast<jlong>(ySize + 2 * uvSize)) {
+        return JNI_FALSE;
+    }
+
+    copyPlaneCroppedToLinear(
+        yPtr, yLimit, yRowStride, yPixelStride,
+        cropLeft, cropTop, width, height, copyWidth, copyHeight, dstPtr
+    );
+    copyPlaneCroppedToLinear(
+        uPtr, uLimit, uRowStride, uPixelStride,
+        cropLeft / 2, cropTop / 2, uvW, uvH, copyWidth / 2, copyHeight / 2, dstPtr + ySize
+    );
+    copyPlaneCroppedToLinear(
+        vPtr, vLimit, vRowStride, vPixelStride,
+        cropLeft / 2, cropTop / 2, uvW, uvH, copyWidth / 2, copyHeight / 2, dstPtr + ySize + uvSize
+    );
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_mma_motionamp_nativebridge_NativeEvmBridge_nativeCopyI420ToImagePlanes(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobject srcI420Buf,
+    jint width, jint height,
+    jobject yBuf, jint yRowStride, jint yPixelStride, jint yLimit,
+    jobject uBuf, jint uRowStride, jint uPixelStride, jint uLimit,
+    jobject vBuf, jint vRowStride, jint vPixelStride, jint vLimit
+) {
+    if (!srcI420Buf || !yBuf || !uBuf || !vBuf || width <= 0 || height <= 0) {
+        return JNI_FALSE;
+    }
+    auto* srcPtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(srcI420Buf));
+    auto* yPtr = static_cast<uint8_t*>(env->GetDirectBufferAddress(yBuf));
+    auto* uPtr = static_cast<uint8_t*>(env->GetDirectBufferAddress(uBuf));
+    auto* vPtr = static_cast<uint8_t*>(env->GetDirectBufferAddress(vBuf));
+    if (!srcPtr || !yPtr || !uPtr || !vPtr) {
+        return JNI_FALSE;
+    }
+
+    const size_t ySize = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const int uvW = width / 2;
+    const int uvH = height / 2;
+    const size_t uvSize = static_cast<size_t>(uvW) * static_cast<size_t>(uvH);
+    const jlong srcCap = env->GetDirectBufferCapacity(srcI420Buf);
+    if (srcCap < static_cast<jlong>(ySize + 2 * uvSize)) {
+        return JNI_FALSE;
+    }
+
+    copyLinearToPlane(srcPtr, width, height, yPtr, yLimit, yRowStride, yPixelStride);
+
+    const uint8_t* srcU = srcPtr + ySize;
+    const uint8_t* srcV = srcPtr + ySize + uvSize;
+
+    // Fast path for NV12 / NV21 interleaved hardware encoder input buffers
+    if (uPixelStride == 2 && vPixelStride == 2 && uRowStride == vRowStride &&
+        (uPtr + 1 == vPtr || vPtr + 1 == uPtr)) {
+        const bool isNv12 = (uPtr + 1 == vPtr);
+        uint8_t* base = isNv12 ? uPtr : vPtr;
+        const int baseLimit = isNv12 ? uLimit : vLimit;
+        for (int row = 0; row < uvH; ++row) {
+            const int dstRowBase = row * uRowStride;
+            if (dstRowBase >= baseLimit) break;
+            const int availPairs = std::clamp((baseLimit - dstRowBase) / 2, 0, uvW);
+            const uint8_t* uRow = srcU + static_cast<size_t>(row) * static_cast<size_t>(uvW);
+            const uint8_t* vRow = srcV + static_cast<size_t>(row) * static_cast<size_t>(uvW);
+            uint8_t* dstRow = base + dstRowBase;
+            if (isNv12) {
+                for (int c = 0; c < availPairs; ++c) {
+                    dstRow[2 * c] = uRow[c];
+                    dstRow[2 * c + 1] = vRow[c];
+                }
+            } else {
+                for (int c = 0; c < availPairs; ++c) {
+                    dstRow[2 * c] = vRow[c];
+                    dstRow[2 * c + 1] = uRow[c];
+                }
+            }
+        }
+    } else {
+        copyLinearToPlane(srcU, uvW, uvH, uPtr, uLimit, uRowStride, uPixelStride);
+        copyLinearToPlane(srcV, uvW, uvH, vPtr, vLimit, vRowStride, vPixelStride);
+    }
+    return JNI_TRUE;
 }
 
 } // extern "C"

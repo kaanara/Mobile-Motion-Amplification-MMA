@@ -34,10 +34,12 @@ set(SHADER_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 file(MAKE_DIRECTORY "${SHADER_GEN_DIR}")
 
 set(COMPUTE_SHADERS
+    yuv_ingest
     pyr_down
     pyr_laplacian
     iir_amplify
     pyr_up_add
+    yuv_pack_out
 )
 
 set(GENERATED_SPV_HEADERS "")

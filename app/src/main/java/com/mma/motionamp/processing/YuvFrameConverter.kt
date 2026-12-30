@@ -2,6 +2,7 @@ package com.mma.motionamp.processing
 
 import android.media.Image
 import android.media.MediaCodecInfo
+import com.mma.motionamp.nativebridge.NativeEvmBridge
 import java.nio.ByteBuffer
 
 /**
@@ -29,6 +30,24 @@ object YuvFrameConverter {
         val copyW = minOf(width, crop.width().takeIf { it > 0 } ?: width)
         val copyH = minOf(height, crop.height().takeIf { it > 0 } ?: height)
         val planes = image.planes
+
+        val yBuf = planes[0].buffer
+        val uBuf = planes[1].buffer
+        val vBuf = planes[2].buffer
+        if (NativeEvmBridge.copyImagePlanesToI420(
+                yBuf = yBuf, yRowStride = planes[0].rowStride, yPixelStride = planes[0].pixelStride, yLimit = yBuf.limit(),
+                uBuf = uBuf, uRowStride = planes[1].rowStride, uPixelStride = planes[1].pixelStride, uLimit = uBuf.limit(),
+                vBuf = vBuf, vRowStride = planes[2].rowStride, vPixelStride = planes[2].pixelStride, vLimit = vBuf.limit(),
+                cropLeft = cropLeft, cropTop = cropTop,
+                width = width, height = height,
+                copyWidth = copyW, copyHeight = copyH,
+                dstI420 = dstI420
+            )
+        ) {
+            dstI420.position(0)
+            dstI420.limit(i420ByteSize(width, height))
+            return
+        }
 
         copyPlaneCroppedToLinear(
             plane = planes[0],
@@ -131,28 +150,28 @@ object YuvFrameConverter {
                 }
             }
         } else {
-            // Semi-planar NV12 (U, V interleaved)
+            // Semi-planar NV12 (U, V interleaved): decode both planes in a single interleaved pass
             val uRow = ByteArray(uvW)
-            val vRow = ByteArray(uvW)
+            val vPlaneBytes = ByteArray(uvW * uvH)
+            val rowPairs = ByteArray(uvW * 2)
             for (row in 0 until uvH) {
                 val start = uOffset + row * effStride
+                if (start in 0 until limit) {
+                    val avail = minOf(uvW * 2, limit - start)
+                    src.position(start)
+                    src.get(rowPairs, 0, avail)
+                    if (avail < uvW * 2) rowPairs.fill(128.toByte(), avail, uvW * 2)
+                } else {
+                    rowPairs.fill(128.toByte())
+                }
+                val vBase = row * uvW
                 for (col in 0 until uvW) {
-                    val idxU = start + col * 2
-                    val idxV = idxU + 1
-                    uRow[col] = if (idxU in 0 until limit) src.get(idxU) else 128.toByte()
-                    vRow[col] = if (idxV in 0 until limit) src.get(idxV) else 128.toByte()
+                    uRow[col] = rowPairs[col * 2]
+                    vPlaneBytes[vBase + col] = rowPairs[col * 2 + 1]
                 }
                 dstI420.put(uRow, 0, uvW)
             }
-            // Second pass for V plane to keep tightly packed I420 order (Y, then all U, then all V)
-            for (row in 0 until uvH) {
-                val start = uOffset + row * effStride
-                for (col in 0 until uvW) {
-                    val idxV = start + col * 2 + 1
-                    vRow[col] = if (idxV in 0 until limit) src.get(idxV) else 128.toByte()
-                }
-                dstI420.put(vRow, 0, uvW)
-            }
+            dstI420.put(vPlaneBytes, 0, vPlaneBytes.size)
         }
 
         dstI420.flip()
@@ -169,6 +188,19 @@ object YuvFrameConverter {
         val uvSize = uvWidth * uvHeight
 
         val planes = dstImage.planes
+        val yBuf = planes[0].buffer
+        val uBuf = planes[1].buffer
+        val vBuf = planes[2].buffer
+        if (NativeEvmBridge.copyI420ToImagePlanes(
+                srcI420 = srcI420,
+                width = width, height = height,
+                yBuf = yBuf, yRowStride = planes[0].rowStride, yPixelStride = planes[0].pixelStride, yLimit = yBuf.limit(),
+                uBuf = uBuf, uRowStride = planes[1].rowStride, uPixelStride = planes[1].pixelStride, uLimit = uBuf.limit(),
+                vBuf = vBuf, vRowStride = planes[2].rowStride, vPixelStride = planes[2].pixelStride, vLimit = vBuf.limit()
+            )
+        ) {
+            return
+        }
 
         writeLinearToPlane(srcI420, 0, width, height, planes[0])
         writeLinearToPlane(srcI420, ySize, uvWidth, uvHeight, planes[1])
@@ -198,13 +230,23 @@ object YuvFrameConverter {
         val uvH = height / 2
         val uvSize = uvW * uvH
 
-        // Write Y plane
-        for (row in 0 until height) {
-            val srcRow = row * width
-            val dstRow = row * effStride
-            for (col in 0 until width) {
-                val di = dstRow + col
-                if (di < limit) dstBuffer.put(di, srcI420.get(srcRow + col))
+        // Write Y plane using row slice/bulk put
+        val srcDup = srcI420.duplicate()
+        if (effStride == width && limit >= ySize) {
+            srcDup.position(0)
+            srcDup.limit(ySize)
+            dstBuffer.position(0)
+            dstBuffer.put(srcDup)
+        } else {
+            val yRow = ByteArray(width)
+            for (row in 0 until height) {
+                srcDup.position(row * width)
+                srcDup.get(yRow, 0, width)
+                val dstRow = row * effStride
+                if (dstRow + width <= limit) {
+                    dstBuffer.position(dstRow)
+                    dstBuffer.put(yRow, 0, width)
+                }
             }
         }
 
@@ -310,10 +352,17 @@ object YuvFrameConverter {
         val pixelStride = dstPlane.pixelStride
         val limit = dstBuf.limit()
 
+        val rowScratch = if (pixelStride == 1) ByteArray(planeWidth) else null
+        val srcDup = if (pixelStride == 1) src.duplicate() else src
         for (row in 0 until planeHeight) {
             val srcRowBase = srcOffset + row * planeWidth
             val dstRowBase = row * rowStride
-            if (pixelStride == 1) {
+            if (pixelStride == 1 && rowScratch != null && dstRowBase + planeWidth <= limit) {
+                srcDup.position(srcRowBase)
+                srcDup.get(rowScratch, 0, planeWidth)
+                dstBuf.position(dstRowBase)
+                dstBuf.put(rowScratch, 0, planeWidth)
+            } else if (pixelStride == 1) {
                 for (col in 0 until planeWidth) {
                     val dstIdx = dstRowBase + col
                     if (dstIdx < limit) dstBuf.put(dstIdx, src.get(srcRowBase + col))

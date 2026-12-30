@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.SystemClock
 import com.mma.motionamp.domain.model.VibrationHeatmapResult
 import com.mma.motionamp.domain.model.VideoClipMeta
 import com.mma.motionamp.nativebridge.NativeEvmBridge
@@ -19,14 +20,64 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 
 /**
- * Scans the entire upright video frame across a spatial tile grid (12x10 or 10x12) via sequential
- * low-RAM MediaCodec decoding and native C++ Welch/Hann FFT to automatically pinpoint the
- * strongest vibrating region and detect scene-wide lighting flicker.
+ * Scans the entire upright video frame across a spatial tile grid (12x10 or 10x12) via greedy
+ * sequential MediaCodec decoding, cached sub-cell offsets, flat primitive buffering, and
+ * multi-core C++ Welch/Hann FFT to pinpoint vibration hotspots and global lighting flicker.
  */
 object VibrationHeatmapScanner {
 
     private const val MAX_SCAN_FRAMES = 360
     private const val SUB_CELLS_PER_TILE = 4 // 2x2 sub-cells per tile prevents edge cancellation
+
+    private class HeatmapOffsetCache(
+        private val uprightW: Int,
+        private val uprightH: Int,
+        private val rotationDegrees: Int,
+        private val cols: Int,
+        private val rows: Int
+    ) {
+        private var cropLeft = -1
+        private var cropTop = -1
+        private var effW = -1
+        private var effH = -1
+        private var rowStride = -1
+        private var pixelStride = -1
+        var offsets = IntArray(0)
+            private set
+
+        fun ensure(cLeft: Int, cTop: Int, w: Int, h: Int, rs: Int, ps: Int): IntArray {
+            if (cropLeft == cLeft && cropTop == cTop && effW == w && effH == h &&
+                rowStride == rs && pixelStride == ps && offsets.isNotEmpty()
+            ) {
+                return offsets
+            }
+            cropLeft = cLeft
+            cropTop = cTop
+            effW = w
+            effH = h
+            rowStride = rs
+            pixelStride = ps
+
+            val out = IntArray(cols * rows * SUB_CELLS_PER_TILE)
+            val tileW = max(2f, uprightW.toFloat() / cols)
+            val tileH = max(2f, uprightH.toFloat() / rows)
+            var idx = 0
+            for (ty in 0 until rows) {
+                for (tx in 0 until cols) {
+                    for (sy in 0 until 2) {
+                        val uy = (ty * tileH + ((sy + 0.5f) / 2f) * tileH).toInt()
+                        for (sx in 0 until 2) {
+                            val ux = (tx * tileW + ((sx + 0.5f) / 2f) * tileW).toInt()
+                            val (cx, cy) = RoiSignalExtractor.uprightToCoded(ux, uy, w, h, rotationDegrees)
+                            out[idx++] = (cTop + cy) * rs + (cLeft + cx) * ps
+                        }
+                    }
+                }
+            }
+            offsets = out
+            return out
+        }
+    }
 
     suspend fun scanClipHeatmap(
         context: Context,
@@ -85,34 +136,42 @@ object VibrationHeatmapScanner {
             var actualCodedH = clip.codedHeight
             var actualStride = clip.codedWidth
 
-            val frames = ArrayList<FloatArray>(MAX_SCAN_FRAMES)
+            val flatSamples = FloatArray(MAX_SCAN_FRAMES * totalColsPerFrame)
+            var frameCount = 0
+            val offsetCache = HeatmapOffsetCache(
+                uprightW = clip.uprightWidth,
+                uprightH = clip.uprightHeight,
+                rotationDegrees = clip.rotationDegrees,
+                cols = cols,
+                rows = rows
+            )
+
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val timeoutUs = 10_000L
+            var lastProgressMs = 0L
 
-            while (!outputDone && frames.size < MAX_SCAN_FRAMES) {
+            while (!outputDone && frameCount < MAX_SCAN_FRAMES) {
                 coroutineContext.ensureActive()
 
-                if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(timeoutUs)
-                    if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        val sampleTimeUs = extractor.sampleTime
-                        if (sampleSize < 0 || sampleTimeUs > endUs) {
-                            decoder.queueInputBuffer(
-                                inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                            )
-                            inputDone = true
-                        } else {
-                            decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, 0)
-                            extractor.advance()
-                        }
+                while (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(0L)
+                    if (inIdx < 0) break
+                    val inBuf = decoder.getInputBuffer(inIdx)!!
+                    val sampleSize = extractor.readSampleData(inBuf, 0)
+                    val sampleTimeUs = extractor.sampleTime
+                    if (sampleSize < 0 || sampleTimeUs > endUs) {
+                        decoder.queueInputBuffer(
+                            inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        inputDone = true
+                    } else {
+                        decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, 0)
+                        extractor.advance()
                     }
                 }
 
-                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 2_000L)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val fmt = decoder.outputFormat
@@ -144,48 +203,45 @@ object VibrationHeatmapScanner {
                             bufferInfo.presentationTimeUs >= startUs &&
                             bufferInfo.presentationTimeUs <= endUs
 
-                        if (inWindow) {
+                        if (inWindow && frameCount < MAX_SCAN_FRAMES) {
+                            val dstOffset = frameCount * totalColsPerFrame
                             val image = decoder.getOutputImage(outIdx)
+                            var wroteFrame = false
                             if (image != null) {
                                 try {
-                                    frames.add(
-                                        sampleGridFromImage(
-                                            image = image,
-                                            codedW = actualCodedW,
-                                            codedH = actualCodedH,
-                                            uprightW = clip.uprightWidth,
-                                            uprightH = clip.uprightHeight,
-                                            rotationDegrees = clip.rotationDegrees,
-                                            cols = cols,
-                                            rows = rows
-                                        )
+                                    sampleGridFromImageInto(
+                                        image = image,
+                                        codedW = actualCodedW,
+                                        codedH = actualCodedH,
+                                        cache = offsetCache,
+                                        dstFlat = flatSamples,
+                                        dstOffset = dstOffset
                                     )
+                                    wroteFrame = true
                                 } finally {
                                     image.close()
                                 }
                             } else {
                                 decoder.getOutputBuffer(outIdx)?.let { rawBuf ->
-                                    frames.add(
-                                        sampleGridFromPlane(
-                                            yBuf = rawBuf,
-                                            rowStride = actualStride,
-                                            pixelStride = 1,
-                                            cropLeft = 0,
-                                            cropTop = 0,
-                                            codedW = actualCodedW,
-                                            codedH = actualCodedH,
-                                            uprightW = clip.uprightWidth,
-                                            uprightH = clip.uprightHeight,
-                                            rotationDegrees = clip.rotationDegrees,
-                                            cols = cols,
-                                            rows = rows
-                                        )
+                                    val offsets = offsetCache.ensure(
+                                        0, 0, actualCodedW, actualCodedH, actualStride, 1
                                     )
+                                    sampleOffsetsInto(rawBuf, offsets, flatSamples, dstOffset)
+                                    wroteFrame = true
                                 }
                             }
-                            val pct = ((bufferInfo.presentationTimeUs - startUs).toFloat() / totalDurUs.toFloat())
-                                .coerceIn(0f, 0.95f)
-                            onProgress(pct)
+
+                            if (wroteFrame) {
+                                frameCount++
+                            }
+
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (nowMs - lastProgressMs >= 33L) {
+                                lastProgressMs = nowMs
+                                val pct = ((bufferInfo.presentationTimeUs - startUs).toFloat() / totalDurUs.toFloat())
+                                    .coerceIn(0f, 0.95f)
+                                onProgress(pct)
+                            }
                         }
 
                         decoder.releaseOutputBuffer(outIdx, false)
@@ -196,17 +252,18 @@ object VibrationHeatmapScanner {
                 }
             }
 
-            if (frames.size < 16) return@withContext null
+            if (frameCount < 16) return@withContext null
 
-            val flat = FloatArray(frames.size * totalColsPerFrame)
-            for (f in frames.indices) {
-                System.arraycopy(frames[f], 0, flat, f * totalColsPerFrame, totalColsPerFrame)
+            val flat = if (frameCount == MAX_SCAN_FRAMES) {
+                flatSamples
+            } else {
+                flatSamples.copyOf(frameCount * totalColsPerFrame)
             }
             onProgress(1f)
 
             NativeEvmBridge.analyzeHeatmapGrid(
                 flatTileCellSeries = flat,
-                numFrames = frames.size,
+                numFrames = frameCount,
                 cols = cols,
                 rows = rows,
                 cellsPerTile = SUB_CELLS_PER_TILE,
@@ -220,72 +277,40 @@ object VibrationHeatmapScanner {
         }
     }
 
-    private fun sampleGridFromImage(
+    private fun sampleGridFromImageInto(
         image: Image,
         codedW: Int,
         codedH: Int,
-        uprightW: Int,
-        uprightH: Int,
-        rotationDegrees: Int,
-        cols: Int,
-        rows: Int
-    ): FloatArray {
+        cache: HeatmapOffsetCache,
+        dstFlat: FloatArray,
+        dstOffset: Int
+    ) {
         val yPlane = image.planes[0]
         val crop = image.cropRect
-        return sampleGridFromPlane(
-            yBuf = yPlane.buffer,
-            rowStride = yPlane.rowStride,
-            pixelStride = yPlane.pixelStride,
-            cropLeft = crop.left.coerceAtLeast(0),
-            cropTop = crop.top.coerceAtLeast(0),
-            codedW = minOf(codedW, crop.width().takeIf { it > 0 } ?: codedW),
-            codedH = minOf(codedH, crop.height().takeIf { it > 0 } ?: codedH),
-            uprightW = uprightW,
-            uprightH = uprightH,
-            rotationDegrees = rotationDegrees,
-            cols = cols,
-            rows = rows
+        val cropLeft = crop.left.coerceAtLeast(0)
+        val cropTop = crop.top.coerceAtLeast(0)
+        val effW = minOf(codedW, crop.width().takeIf { it > 0 } ?: codedW)
+        val effH = minOf(codedH, crop.height().takeIf { it > 0 } ?: codedH)
+        val offsets = cache.ensure(
+            cropLeft, cropTop, effW, effH, yPlane.rowStride, yPlane.pixelStride
         )
+        sampleOffsetsInto(yPlane.buffer, offsets, dstFlat, dstOffset)
     }
 
-    private fun sampleGridFromPlane(
+    private fun sampleOffsetsInto(
         yBuf: ByteBuffer,
-        rowStride: Int,
-        pixelStride: Int,
-        cropLeft: Int,
-        cropTop: Int,
-        codedW: Int,
-        codedH: Int,
-        uprightW: Int,
-        uprightH: Int,
-        rotationDegrees: Int,
-        cols: Int,
-        rows: Int
-    ): FloatArray {
+        offsets: IntArray,
+        dstFlat: FloatArray,
+        dstOffset: Int
+    ) {
         val limit = yBuf.limit()
-        val out = FloatArray(cols * rows * SUB_CELLS_PER_TILE)
-        val tileW = max(2f, uprightW.toFloat() / cols)
-        val tileH = max(2f, uprightH.toFloat() / rows)
-
-        var idx = 0
-        for (ty in 0 until rows) {
-            for (tx in 0 until cols) {
-                // 2x2 sub-cells per tile
-                for (sy in 0 until 2) {
-                    val uy = (ty * tileH + ((sy + 0.5f) / 2f) * tileH).toInt()
-                    for (sx in 0 until 2) {
-                        val ux = (tx * tileW + ((sx + 0.5f) / 2f) * tileW).toInt()
-                        val (cx, cy) = RoiSignalExtractor.uprightToCoded(ux, uy, codedW, codedH, rotationDegrees)
-                        val offset = (cropTop + cy) * rowStride + (cropLeft + cx) * pixelStride
-                        out[idx++] = if (offset in 0 until limit) {
-                            (yBuf.get(offset).toInt() and 0xFF).toFloat()
-                        } else {
-                            0f
-                        }
-                    }
-                }
+        for (i in offsets.indices) {
+            val off = offsets[i]
+            dstFlat[dstOffset + i] = if (off in 0 until limit) {
+                (yBuf.get(off).toInt() and 0xFF).toFloat()
+            } else {
+                0f
             }
         }
-        return out
     }
 }

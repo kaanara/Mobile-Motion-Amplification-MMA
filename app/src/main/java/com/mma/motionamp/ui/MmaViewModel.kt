@@ -39,6 +39,7 @@ import com.mma.motionamp.processing.RoiSignalExtractor
 import com.mma.motionamp.processing.VideoMetadataInspector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,6 +124,7 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
     private var heatmapJob: Job? = null
     private var diagJob: Job? = null
     private var bioJob: Job? = null
+    private var previewRefreshJob: Job? = null
     private var capabilitiesInitialized = false
 
     fun initCapabilities(displayRefreshHz: Float) {
@@ -415,13 +417,44 @@ class MmaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateTrimRange(startMs: Long, endMs: Long) {
+        var prevStartMs = -1L
+        var newStartMs = -1L
+        var updatedClip: VideoClipMeta? = null
+
         _uiState.update { state ->
             val clip = state.activeClip ?: return@update state
+            prevStartMs = clip.trimStartMs
             val safeStart = startMs.coerceIn(0L, maxOf(0L, clip.durationMs - 250L))
             val safeEnd = endMs.coerceIn(safeStart + 250L, clip.durationMs)
-            state.copy(
-                activeClip = clip.copy(trimStartMs = safeStart, trimEndMs = safeEnd)
-            )
+            newStartMs = safeStart
+            val next = clip.copy(trimStartMs = safeStart, trimEndMs = safeEnd)
+            updatedClip = next
+            state.copy(activeClip = next)
+        }
+
+        val clip = updatedClip ?: return
+        if (kotlin.math.abs(newStartMs - prevStartMs) >= 120L) {
+            previewRefreshJob?.cancel()
+            previewRefreshJob = viewModelScope.launch {
+                delay(200L)
+                val bmp = VideoMetadataInspector.extractPreviewFrameAt(
+                    context = appContext,
+                    uri = clip.uri,
+                    localFile = clip.localFilePath?.let { File(it) },
+                    timeUs = newStartMs * 1_000L,
+                    codedWidth = clip.codedWidth,
+                    codedHeight = clip.codedHeight,
+                    rotationDegrees = clip.rotationDegrees
+                ) ?: return@launch
+                _uiState.update { state ->
+                    val cur = state.activeClip ?: return@update state
+                    if (cur.uri == clip.uri && cur.trimStartMs == newStartMs) {
+                        state.copy(activeClip = cur.copy(firstFrameBitmap = bmp))
+                    } else {
+                        state
+                    }
+                }
+            }
         }
     }
 

@@ -1,0 +1,160 @@
+#version 450
+
+// Portable 8x8 (64-invocation) workgroup for broad mobile GPU compatibility & 2D cache locality
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InI420Buffer {
+    uint packedWords[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer Gauss0Buffer {
+    vec4 gauss0[];
+};
+
+layout(push_constant) uniform PushConsts {
+    int srcW;
+    int srcH;
+    int outW;
+    int outH;
+    int rotationDegrees;
+    int enableCrop;
+    int cropLeft;
+    int cropTop;
+    int cropWidth;
+    int cropHeight;
+    int denoiseStrength;
+} pc;
+
+float readByteNorm(int byteIdx) {
+    uint word = packedWords[uint(byteIdx) >> 2u];
+    uint shift = uint(byteIdx & 3) * 8u;
+    return float((word >> shift) & 0xFFu) * (1.0 / 255.0);
+}
+
+vec3 sampleCodedYuv(float cx, float cy) {
+    int ySize = pc.srcW * pc.srcH;
+    int uvW = pc.srcW >> 1;
+    int uvH = pc.srcH >> 1;
+    int uvSize = uvW * uvH;
+
+    // Bilinear sample Y plane
+    float fy = clamp(cy, 0.0, float(pc.srcH - 1));
+    float fx = clamp(cx, 0.0, float(pc.srcW - 1));
+    int x0 = int(floor(fx));
+    int y0 = int(floor(fy));
+    int x1 = min(x0 + 1, pc.srcW - 1);
+    int y1 = min(y0 + 1, pc.srcH - 1);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+
+    float y00 = readByteNorm(y0 * pc.srcW + x0);
+    float y10 = readByteNorm(y0 * pc.srcW + x1);
+    float y01 = readByteNorm(y1 * pc.srcW + x0);
+    float y11 = readByteNorm(y1 * pc.srcW + x1);
+    float yVal = mix(mix(y00, y10, tx), mix(y01, y11, tx), ty);
+
+    // Bilinear sample half-resolution U and V planes
+    float ufx = clamp((cx + 0.5) * 0.5 - 0.5, 0.0, float(uvW - 1));
+    float ufy = clamp((cy + 0.5) * 0.5 - 0.5, 0.0, float(uvH - 1));
+    int ux0 = int(floor(ufx));
+    int uy0 = int(floor(ufy));
+    int ux1 = min(ux0 + 1, uvW - 1);
+    int uy1 = min(uy0 + 1, uvH - 1);
+    float utx = ufx - float(ux0);
+    float uty = ufy - float(uy0);
+
+    int rowU0 = ySize + uy0 * uvW;
+    int rowU1 = ySize + uy1 * uvW;
+    float uVal = mix(
+        mix(readByteNorm(rowU0 + ux0), readByteNorm(rowU0 + ux1), utx),
+        mix(readByteNorm(rowU1 + ux0), readByteNorm(rowU1 + ux1), utx),
+        uty
+    );
+
+    int rowV0 = rowU0 + uvSize;
+    int rowV1 = rowU1 + uvSize;
+    float vVal = mix(
+        mix(readByteNorm(rowV0 + ux0), readByteNorm(rowV0 + ux1), utx),
+        mix(readByteNorm(rowV1 + ux0), readByteNorm(rowV1 + ux1), utx),
+        uty
+    );
+
+    return vec3(yVal, uVal, vVal);
+}
+
+vec3 sampleUprightYuv(float ux, float uy) {
+    float cx;
+    float cy;
+    if (pc.rotationDegrees == 90) {
+        cx = uy;
+        cy = float(pc.srcH - 1) - ux;
+    } else if (pc.rotationDegrees == 180) {
+        cx = float(pc.srcW - 1) - ux;
+        cy = float(pc.srcH - 1) - uy;
+    } else if (pc.rotationDegrees == 270) {
+        cx = float(pc.srcW - 1) - uy;
+        cy = ux;
+    } else {
+        cx = ux;
+        cy = uy;
+    }
+    return sampleCodedYuv(cx, cy);
+}
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    if (gx >= pc.outW || gy >= pc.outH) return;
+
+    int uprightW = (pc.rotationDegrees == 90 || pc.rotationDegrees == 270) ? pc.srcH : pc.srcW;
+    int uprightH = (pc.rotationDegrees == 90 || pc.rotationDegrees == 270) ? pc.srcW : pc.srcH;
+
+    int roiL = (pc.enableCrop != 0 && pc.cropWidth > 0) ? pc.cropLeft : 0;
+    int roiT = (pc.enableCrop != 0 && pc.cropHeight > 0) ? pc.cropTop : 0;
+    int roiW = (pc.enableCrop != 0 && pc.cropWidth > 0) ? pc.cropWidth : uprightW;
+    int roiH = (pc.enableCrop != 0 && pc.cropHeight > 0) ? pc.cropHeight : uprightH;
+
+    float stepX = float(roiW) / float(pc.outW);
+    float stepY = float(roiH) / float(pc.outH);
+    float ux = float(roiL) + (float(gx) + 0.5) * stepX - 0.5;
+    float uy = float(roiT) + (float(gy) + 0.5) * stepY - 0.5;
+
+    // Anti-aliased 2x2 area integration when downscaling (matches INTER_AREA quality)
+    vec3 center;
+    if (stepX > 1.35 || stepY > 1.35) {
+        float dx = 0.25 * stepX;
+        float dy = 0.25 * stepY;
+        center = 0.25 * (
+            sampleUprightYuv(ux - dx, uy - dy) +
+            sampleUprightYuv(ux + dx, uy - dy) +
+            sampleUprightYuv(ux - dx, uy + dy) +
+            sampleUprightYuv(ux + dx, uy + dy)
+        );
+    } else {
+        center = sampleUprightYuv(ux, uy);
+    }
+
+    vec3 outYuv = center;
+    if (pc.denoiseStrength > 0) {
+        // Stage 1: Edge-preserving spatial luma blend + gentle chroma smoothing directly in GPU ingest
+        float radiusScale = (pc.denoiseStrength >= 2) ? 1.55 : 1.0;
+        float sx = stepX * radiusScale;
+        float sy = stepY * radiusScale;
+
+        vec3 blur = center * 0.25
+            + (sampleUprightYuv(ux - sx, uy) + sampleUprightYuv(ux + sx, uy)
+             + sampleUprightYuv(ux, uy - sy) + sampleUprightYuv(ux, uy + sy)) * 0.125
+            + (sampleUprightYuv(ux - sx, uy - sy) + sampleUprightYuv(ux + sx, uy - sy)
+             + sampleUprightYuv(ux - sx, uy + sy) + sampleUprightYuv(ux + sx, uy + sy)) * 0.0625;
+
+        float edgeThresh = (pc.denoiseStrength >= 2) ? (20.0 / 255.0) : (12.0 / 255.0);
+        float maxBlend = (pc.denoiseStrength >= 2) ? 0.76 : 0.52;
+        float diffY = abs(center.r - blur.r);
+        float blendY = (diffY >= edgeThresh) ? 0.0 : (maxBlend * (1.0 - diffY / edgeThresh));
+
+        outYuv.r = clamp(mix(center.r, blur.r, blendY), 0.0, 1.0);
+        outYuv.gb = clamp(blur.gb, 0.0, 1.0);
+    }
+
+    gauss0[gy * pc.outW + gx] = vec4(outYuv, 0.0);
+}
